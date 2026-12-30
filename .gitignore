@@ -1,0 +1,33 @@
+# Gradle / Android
+.gradle/
+.kotlin/
+build/
+**/build/
+local.properties
+captures/
+.externalNativeBuild/
+.cxx/
+
+# IDE
+.idea/
+*.iml
+*.ipr
+*.iws
+.vscode/
+
+# Secrets / Signing / Firebase
+google-services.json
+*.jks
+*.keystore
+*.p12
+
+# Rust
+**/target/
+*.so
+!core/crypto-rust/src/main/jniLibs/**/*.so
+*.dylib
+*.dll
+
+# OS
+.DS_Store
+Thumbs.db

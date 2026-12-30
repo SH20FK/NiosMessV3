@@ -1,0 +1,137 @@
+package ru.nios.mess.core.crypto
+
+import android.content.Context
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.Base64
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.preferencesDataStore
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import java.security.KeyStore
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
+
+private val Context.niosVaultDataStore by preferencesDataStore(name = "nios_secure_vault")
+
+@Serializable
+data class StoredIdentityKeys(
+    val epoch: String,
+    val dhPrivateB64: String,
+    val dhPublicB64: String,
+    val edSeedB64: String,
+    val edPublicB64: String,
+    val backupKeyB64: String,
+    val backupB64: String,
+    val registerSignatureB64: String,
+    val registeredOnServer: Boolean = false,
+)
+
+@Serializable
+data class StoredSession(
+    val centralSessionToken: String,
+    val centralSessionExpiresAt: String,
+    val messengerToken: String? = null,
+    val userId: Long? = null,
+    val niosId: String? = null,
+    val username: String? = null,
+    val displayName: String? = null,
+    val email: String? = null,
+    val identity: StoredIdentityKeys? = null,
+)
+
+class AndroidKeyStoreVault(private val context: Context) {
+
+    private val keyAlias = "nios_master_vault_v3"
+    private val payloadKey = stringPreferencesKey("encrypted_session_v3")
+    private val json = Json { ignoreUnknownKeys = true }
+
+    private fun getOrCreateMasterKey(): SecretKey {
+        val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        val existing = keyStore.getKey(keyAlias, null) as? SecretKey
+        if (existing != null) return existing
+
+        val generator = KeyGenerator.getInstance(
+            KeyProperties.KEY_ALGORITHM_AES,
+            "AndroidKeyStore",
+        )
+        val spec = KeyGenParameterSpec.Builder(
+            keyAlias,
+            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+        )
+            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+            .setKeySize(256)
+            .build()
+        generator.init(spec)
+        return generator.generateKey()
+    }
+
+    suspend fun saveSession(session: StoredSession) {
+        val plaintext = json.encodeToString(session).encodeToByteArray()
+        try {
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.ENCRYPT_MODE, getOrCreateMasterKey())
+            val iv = cipher.iv
+            val ciphertext = cipher.doFinal(plaintext)
+            val packed = ByteArray(1 + iv.size + ciphertext.size)
+            packed[0] = iv.size.toByte()
+            iv.copyInto(packed, 1)
+            ciphertext.copyInto(packed, 1 + iv.size)
+            val encoded = Base64.encodeToString(packed, Base64.NO_WRAP)
+            packed.fill(0)
+            ciphertext.fill(0)
+            context.niosVaultDataStore.edit { prefs ->
+                prefs[payloadKey] = encoded
+            }
+        } finally {
+            plaintext.fill(0)
+        }
+    }
+
+    suspend fun loadSession(): StoredSession? {
+        val encoded = context.niosVaultDataStore.data.map { it[payloadKey] }.first() ?: return null
+        val packed = try {
+            Base64.decode(encoded, Base64.NO_WRAP)
+        } catch (_: IllegalArgumentException) {
+            return null
+        }
+        if (packed.size < 1 + 12 + 16) {
+            packed.fill(0)
+            return null
+        }
+        val ivLen = packed[0].toInt() and 0xFF
+        if (ivLen != 12 || packed.size <= 1 + ivLen + 16) {
+            packed.fill(0)
+            return null
+        }
+        val iv = packed.copyOfRange(1, 1 + ivLen)
+        val ciphertext = packed.copyOfRange(1 + ivLen, packed.size)
+        var plaintext: ByteArray? = null
+        return try {
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, getOrCreateMasterKey(), GCMParameterSpec(128, iv))
+            plaintext = cipher.doFinal(ciphertext)
+            json.decodeFromString<StoredSession>(plaintext.decodeToString())
+        } catch (_: Exception) {
+            null
+        } finally {
+            packed.fill(0)
+            iv.fill(0)
+            ciphertext.fill(0)
+            plaintext?.fill(0)
+        }
+    }
+
+    suspend fun clearSession() {
+        context.niosVaultDataStore.edit { prefs ->
+            prefs.remove(payloadKey)
+        }
+    }
+}

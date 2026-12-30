@@ -18,6 +18,8 @@ android {
         applicationId = "ru.nios.mess"
         minSdk = 28
         targetSdk = 35
+        // The UniFFI transport is a required native dependency on every supported device.
+        ndk { abiFilters += setOf("arm64-v8a", "x86_64") }
         // A release workflow run has one immutable Android versionCode, even on rerun.
         val releaseNumber = providers.gradleProperty("niosReleaseNumber").orNull?.toInt()
         versionCode = if (releaseNumber != null) 30_000 + releaseNumber else 2

@@ -6,6 +6,14 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.layout.navigationBarsPadding
+import ru.nios.mess.core.designsystem.rememberReducedMotion
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.rounded.MoreVert
+import ru.nios.mess.core.designsystem.groupedItemShape
+import ru.nios.mess.ui.auth.WelcomeArt
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
@@ -22,7 +30,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -39,11 +46,9 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LoadingIndicator
-import androidx.compose.material3.MaterialShapes
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.toShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -59,7 +64,6 @@ import ru.nios.mess.core.data.ChatEntity
 import ru.nios.mess.core.designsystem.ConnectedFilterGroup
 import ru.nios.mess.core.designsystem.DigitRoll
 import ru.nios.mess.core.designsystem.NiosEntityKind
-import ru.nios.mess.core.designsystem.NiosLogoMark
 import ru.nios.mess.core.designsystem.ShapeMorphAvatar
 import ru.nios.mess.core.network.WsConnectionState
 import java.time.Instant
@@ -82,6 +86,8 @@ fun ChatListScreen(
     onNewChatClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val motion = MaterialTheme.motionScheme
+    val reduced = rememberReducedMotion()
     val filteredChats = remember(chats, selectedFilter) {
         when (selectedFilter) {
             ChatFilter.ALL -> chats.filterNot { it.isArchived }
@@ -98,7 +104,7 @@ fun ChatListScreen(
         modifier = modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.surface)
-            .statusBarsPadding(),
+            .statusBarsPadding().navigationBarsPadding(),
     ) {
         // Branded top bar
         Row(
@@ -112,19 +118,15 @@ fun ChatListScreen(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                NiosLogoMark(
-                    modifier = Modifier.size(30.dp),
-                    tint = MaterialTheme.colorScheme.onSurface,
-                )
                 Text(
-                    text = "NiosMess",
-                    style = MaterialTheme.typography.headlineSmallEmphasized,
+                    text = "Чаты",
+                    style = MaterialTheme.typography.headlineLargeEmphasized,
                     color = MaterialTheme.colorScheme.onSurface,
                 )
             }
 
             if (isRefreshing || connectionState is WsConnectionState.Connecting || connectionState is WsConnectionState.Handshaking || connectionState is WsConnectionState.Authenticating) {
-                LoadingIndicator(modifier = Modifier.size(28.dp))
+                if (reduced) Text("Загрузка…") else LoadingIndicator(modifier = Modifier.size(28.dp))
             } else {
                 IconButton(onClick = onRefresh) {
                     Icon(
@@ -215,7 +217,7 @@ fun ChatListScreen(
                     }
                 }
             }
-        } else if (filteredChats.isEmpty() && isRefreshing) {
+        } else if (filteredChats.isEmpty() && (isRefreshing || (!isOffline && connectionState != WsConnectionState.Connected))) {
             // Subtle placeholder rows matching real list geometry
             Column(
                 modifier = Modifier
@@ -234,47 +236,23 @@ fun ChatListScreen(
                 }
             }
         } else if (filteredChats.isEmpty()) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(28.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Column(
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Column(Modifier.verticalScroll(rememberScrollState()).padding(24.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(14.dp),
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(84.dp)
-                            .clip(MaterialShapes.Cookie9Sided.toShape())
-                            .background(MaterialTheme.colorScheme.primaryContainer),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        NiosLogoMark(
-                            modifier = Modifier.size(44.dp),
-                            tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                        )
-                    }
-                    Text(
-                        text = if (selectedFilter == ChatFilter.ARCHIVE) "Архив пуст" else "Пока нет чатов",
-                        style = MaterialTheme.typography.headlineSmall,
-                        color = MaterialTheme.colorScheme.onSurface,
-                    )
-                    Text(
-                        text = if (selectedFilter == ChatFilter.ARCHIVE) {
-                            "Здесь появятся скрытые диалоги."
-                        } else {
-                            "Начните переписку по @username или откройте Избранное."
-                        },
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        textAlign = TextAlign.Center,
-                    )
-                    if (selectedFilter != ChatFilter.ARCHIVE) {
-                        FilledTonalButton(onClick = onNewChatClick) {
-                            Text("Начать диалог")
-                        }
+                    verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    WelcomeArt(Modifier.fillMaxWidth().height(144.dp))
+                    Text(when (selectedFilter) {
+                        ChatFilter.ALL -> "Здесь будут ваши чаты"
+                        ChatFilter.DIRECT -> "Пока нет личных чатов"
+                        ChatFilter.GROUPS -> "Пока нет групп и каналов"
+                        ChatFilter.ARCHIVE -> "Архив пуст"
+                    }, style = MaterialTheme.typography.titleLargeEmphasized, textAlign = TextAlign.Center)
+                    if (selectedFilter == ChatFilter.ARCHIVE || selectedFilter == ChatFilter.GROUPS) {
+                        Text(if (selectedFilter == ChatFilter.ARCHIVE) "В меню чата выберите «В архив»."
+                            else "Здесь появятся группы и каналы, к которым вы присоединитесь.",
+                            textAlign = TextAlign.Center, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    } else {
+                        FilledTonalButton(onClick = onNewChatClick) { Text("Написать сообщение") }
                     }
                 }
             }
@@ -284,18 +262,22 @@ fun ChatListScreen(
                 contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 104.dp),
                 verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
-                items(
+                itemsIndexed(
                     items = filteredChats,
-                    key = { it.id },
-                ) { chat ->
+                    key = { _, chat -> chat.id },
+                    contentType = { _, _ -> "chat" },
+                ) { index, chat ->
                     ChatRowItem(
+                        shape = groupedItemShape(index, filteredChats.size),
                         chat = chat,
                         isSelected = chat.id == selectedChatId,
                         onClick = { onChatClick(chat.id) },
                         onTogglePin = { onTogglePin(chat) },
                         onToggleArchive = { onToggleArchive(chat) },
                         modifier = Modifier.animateItem(
-                            placementSpec = MaterialTheme.motionScheme.defaultSpatialSpec(),
+                            fadeInSpec = motion.defaultEffectsSpec(),
+                            placementSpec = if (reduced) null else motion.defaultSpatialSpec(),
+                            fadeOutSpec = motion.fastEffectsSpec(),
                         ),
                     )
                 }
@@ -307,6 +289,7 @@ fun ChatListScreen(
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun ChatRowItem(
+    shape: RoundedCornerShape,
     chat: ChatEntity,
     isSelected: Boolean,
     onClick: () -> Unit,
@@ -323,19 +306,18 @@ private fun ChatRowItem(
         else -> NiosEntityKind.DIRECT
     }
 
-    val rowBg = if (isSelected) {
-        MaterialTheme.colorScheme.secondaryContainer
-    } else {
-        MaterialTheme.colorScheme.surface
-    }
+    val rowBg by androidx.compose.animation.animateColorAsState(
+        if (isSelected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerLowest,
+        MaterialTheme.motionScheme.defaultEffectsSpec(), label = "selectedChat",
+    )
 
     Box(modifier = modifier.fillMaxWidth()) {
         Surface(
             color = rowBg,
-            shape = RoundedCornerShape(24.dp),
+            shape = shape,
             modifier = Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(24.dp))
+                .clip(shape)
                 .combinedClickable(
                     onClick = onClick,
                     onLongClick = { menuExpanded = true },
@@ -346,7 +328,7 @@ private fun ChatRowItem(
                     .fillMaxWidth()
                     .padding(horizontal = 12.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(14.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 ShapeMorphAvatar(
                     displayName = chat.name,
@@ -393,7 +375,7 @@ private fun ChatRowItem(
                         }
                         Spacer(Modifier.width(8.dp))
                         Text(
-                            text = formatShortTime(chat.lastMessageTime),
+                            text = remember(chat.lastMessageTime) { formatShortTime(chat.lastMessageTime) },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
@@ -447,6 +429,9 @@ private fun ChatRowItem(
                             }
                         }
                     }
+                }
+                IconButton(onClick = { menuExpanded = true }) {
+                    Icon(Icons.Rounded.MoreVert, "Меню чата", tint = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
         }

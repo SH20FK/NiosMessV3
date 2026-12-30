@@ -51,7 +51,7 @@ class MessengerRepository(
     private val vault: AndroidKeyStoreVault,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val json = Json { ignoreUnknownKeys = true }
+    private val json = Json { ignoreUnknownKeys = true; coerceInputValues = true }
     private val chatDao = database.chatDao()
     private val messageDao = database.messageDao()
     private val peerDao = database.peerIdentityDao()
@@ -146,7 +146,6 @@ class MessengerRepository(
 
         val session = wsClient.getCurrentSession() ?: error("Сессия не найдена")
         val ownUserId = session.userId ?: error("ID пользователя не определён")
-        val chat = chatDao.observeById(chatId).let { null }
 
         // Check ordinary E2EE status for this chat
         val e2eeStatus = wsClient.request(
@@ -268,7 +267,7 @@ class MessengerRepository(
     suspend fun search(query: String): Result<List<WsChatDto>> = runCatching {
         val el = wsClient.request(
             "search",
-            buildJsonObject { put("query", query.trim()) },
+            buildJsonObject { put("q", query.trim()) },
         ).getOrThrow()
         val users = (el as? JsonObject)?.get("users")?.jsonArray.orEmpty()
         users.mapNotNull { item ->
@@ -325,10 +324,19 @@ class MessengerRepository(
         return NiosCryptoEngine.fingerprint(id.dhPublicB64, id.edPublicB64)
     }
 
+    suspend fun signIn(token: String) {
+        wsClient.signIn(token, onAccountChange = ::clearLocalChats)
+    }
+
     suspend fun logout() {
         runCatching { wsClient.request("logout") }
         wsClient.disconnect(stopReconnect = true)
         vault.clearSession()
+        clearLocalChats()
+    }
+
+    private suspend fun clearLocalChats() {
+        _typingByChat.value = emptyMap()
         chatDao.clearAll()
         messageDao.clearAll()
         peerDao.clearAll()

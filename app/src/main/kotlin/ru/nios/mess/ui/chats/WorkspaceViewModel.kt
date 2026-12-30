@@ -105,25 +105,29 @@ class WorkspaceViewModel @Inject constructor(
     fun observeMessages(chatId: Long) = repository.observeMessages(chatId)
     fun parseReactions(jsonStr: String) = repository.parseReactions(jsonStr)
 
+    private var currentChat: Long? = null
+
     fun openChat(chatId: Long) {
+        currentChat = chatId
+        _chatSecurity.value = null
         viewModelScope.launch {
             repository.refreshHistory(chatId)
             repository.markRead(chatId)
-            repository.getChatSecurity(chatId).onSuccess { _chatSecurity.value = it }
+            repository.getChatSecurity(chatId).onSuccess { if (currentChat == chatId) _chatSecurity.value = it }
         }
     }
 
     fun loadChatSecurity(chatId: Long) {
         viewModelScope.launch {
-            repository.getChatSecurity(chatId).onSuccess { _chatSecurity.value = it }
+            repository.getChatSecurity(chatId).onSuccess { if (currentChat == chatId) _chatSecurity.value = it }
         }
     }
 
-    fun sendMessage(chatId: Long, text: String, replyToId: Long?, onSent: () -> Unit = {}) {
+    fun sendMessage(chatId: Long, text: String, replyToId: Long?, onComplete: (Boolean) -> Unit) {
         viewModelScope.launch {
-            repository.sendTextMessage(chatId, text, replyToId)
-                .onSuccess { onSent() }
-                .onFailure { _error.value = it.message }
+            val result = repository.sendTextMessage(chatId, text, replyToId)
+            result.onFailure { _error.value = "Сообщение не отправлено. Повторите попытку." }
+            onComplete(result.isSuccess)
         }
     }
 
@@ -177,17 +181,21 @@ class WorkspaceViewModel @Inject constructor(
         }
     }
 
+    private var searchJob: kotlinx.coroutines.Job? = null
+
     fun onSearchQueryChange(query: String) {
+        searchJob?.cancel()
         _searchQuery.value = query
-        if (query.trim().length < 2) {
-            _searchResults.value = emptyList()
-            return
-        }
-        viewModelScope.launch {
-            _isSearching.value = true
-            repository.search(query)
-                .onSuccess { _searchResults.value = it }
-                .onFailure { _error.value = it.message }
+        _searchResults.value = emptyList()
+        val term = query.trim().removePrefix("@")
+        _isSearching.value = term.length >= 2
+        if (!_isSearching.value) return
+        searchJob = viewModelScope.launch {
+            kotlinx.coroutines.delay(300)
+            val result = repository.search(term)
+            if (query != _searchQuery.value) return@launch
+            result.onSuccess { _searchResults.value = it }
+                .onFailure { _error.value = "Не удалось выполнить поиск" }
             _isSearching.value = false
         }
     }

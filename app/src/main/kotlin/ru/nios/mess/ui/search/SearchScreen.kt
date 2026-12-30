@@ -2,6 +2,14 @@
 
 package ru.nios.mess.ui.search
 
+import androidx.compose.foundation.layout.navigationBarsPadding
+import ru.nios.mess.core.designsystem.rememberReducedMotion
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.material3.MaterialShapes
+import androidx.compose.material3.toShape
+import androidx.compose.ui.text.style.TextAlign
+import ru.nios.mess.core.designsystem.groupedItemShape
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -15,7 +23,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
@@ -47,15 +54,17 @@ fun SearchScreen(
     onUserClick: (WsChatDto) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val motion = MaterialTheme.motionScheme
+    val reduced = rememberReducedMotion()
     Column(
         modifier = modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.surface)
-            .statusBarsPadding(),
+            .statusBarsPadding().navigationBarsPadding().imePadding(),
     ) {
         Text(
             text = "Поиск",
-            style = MaterialTheme.typography.headlineLarge,
+            style = MaterialTheme.typography.headlineLargeEmphasized,
             color = MaterialTheme.colorScheme.onSurface,
             modifier = Modifier.padding(start = 20.dp, end = 20.dp, top = 16.dp, bottom = 12.dp),
         )
@@ -63,7 +72,7 @@ fun SearchScreen(
         OutlinedTextField(
             value = query,
             onValueChange = onQueryChange,
-            placeholder = { Text("Поиск по @username или имени") },
+            placeholder = { Text("Имя или @username") },
             singleLine = true,
             shape = RoundedCornerShape(28.dp),
             leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
@@ -92,34 +101,41 @@ fun SearchScreen(
                     .padding(32.dp),
                 contentAlignment = Alignment.Center,
             ) {
-                LoadingIndicator(modifier = Modifier.size(36.dp))
+                if (reduced) Text("Ищем…") else LoadingIndicator(modifier = Modifier.size(36.dp))
             }
-        } else if (query.trim().length >= 2 && results.isEmpty()) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(24.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    text = "По запросу «${query.trim()}» ничего не найдено",
-                    style = MaterialTheme.typography.bodyLarge,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+        } else if (results.isEmpty()) {
+            val empty = query.trim().removePrefix("@").length < 2
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Column(Modifier.padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Box(Modifier.size(96.dp).clip(MaterialShapes.Cookie9Sided.toShape())
+                        .background(MaterialTheme.colorScheme.secondaryContainer), contentAlignment = Alignment.Center) {
+                        Icon(Icons.Rounded.Search, null, Modifier.size(40.dp),
+                            tint = MaterialTheme.colorScheme.onSecondaryContainer)
+                    }
+                    Text(if (empty) "Кого ищем?" else "Никого не нашли",
+                        style = MaterialTheme.typography.titleLargeEmphasized)
+                    Text(if (empty) "Введите хотя бы два символа имени." else "Проверьте написание имени или введите @username.",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
+                }
             }
         } else {
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 12.dp, bottom = 104.dp),
+                contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 12.dp, bottom = 24.dp),
                 verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
-                items(results, key = { it.id }) { user ->
+                itemsIndexed(results, key = { _, user -> user.id }, contentType = { _, _ -> "person" }) { index, user ->
+                    val shape = groupedItemShape(index, results.size)
                     Surface(
-                        color = MaterialTheme.colorScheme.surface,
-                        shape = RoundedCornerShape(24.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerLowest,
+                        shape = shape,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(24.dp))
+                            .animateItem(fadeInSpec = motion.defaultEffectsSpec(),
+                                placementSpec = if (reduced) null else motion.defaultSpatialSpec(),
+                                fadeOutSpec = motion.fastEffectsSpec())
+                            .clip(shape)
                             .clickable { onUserClick(user) },
                     ) {
                         Row(

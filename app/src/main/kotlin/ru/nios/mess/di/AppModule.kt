@@ -10,7 +10,6 @@ import dagger.hilt.components.SingletonComponent
 import okhttp3.OkHttpClient
 import ru.nios.mess.core.crypto.AndroidKeyStoreVault
 import ru.nios.mess.core.data.AppearanceStore
-import ru.nios.mess.core.data.CredentialHelper
 import ru.nios.mess.core.data.MessengerRepository
 import ru.nios.mess.core.data.NiosDatabase
 import ru.nios.mess.core.network.NiosIdAuthClient
@@ -45,11 +44,9 @@ object AppModule {
     @Singleton
     fun provideWsClient(
         httpClient: OkHttpClient,
-        authClient: NiosIdAuthClient,
         vault: AndroidKeyStoreVault,
     ): NiosWsClient = NiosWsClient(
         httpClient = httpClient,
-        authClient = authClient,
         vault = vault,
     )
 
@@ -64,11 +61,6 @@ object AppModule {
     @Singleton
     fun provideAppearanceStore(@ApplicationContext context: Context): AppearanceStore =
         AppearanceStore(context)
-
-    @Provides
-    @Singleton
-    fun provideCredentialHelper(@ApplicationContext context: Context): CredentialHelper =
-        CredentialHelper(context)
 
     @Provides
     @Singleton

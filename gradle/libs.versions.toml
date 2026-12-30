@@ -22,7 +22,6 @@ coroutines = "1.10.2"
 room = "2.8.5"
 datastore = "1.1.4"
 coil3 = "3.1.0"
-credentials = "1.5.0"
 jna = "5.14.0"
 
 junit = "4.13.2"
@@ -69,8 +68,6 @@ datastore-preferences = { module = "androidx.datastore:datastore-preferences", v
 coil-compose = { module = "io.coil-kt.coil3:coil-compose", version.ref = "coil3" }
 coil-network-okhttp = { module = "io.coil-kt.coil3:coil-network-okhttp", version.ref = "coil3" }
 
-androidx-credentials = { module = "androidx.credentials:credentials", version.ref = "credentials" }
-androidx-credentials-play-services-auth = { module = "androidx.credentials:credentials-play-services-auth", version.ref = "credentials" }
 
 jna = { module = "net.java.dev.jna:jna", version.ref = "jna" }
 junit = { module = "junit:junit", version.ref = "junit" }

@@ -201,6 +201,7 @@ fun NiosTheme(
     val colorScheme = remember(base, amoled) { if (amoled) base.toAmoledBlack() else base }
 
     CompositionLocalProvider(
+        LocalReducedMotion provides observeReducedMotion(),
         LocalNiosExtendedColors provides if (darkTheme) DarkExtended else LightExtended,
         LocalTonalElevationEnabled provides !amoled,
     ) {

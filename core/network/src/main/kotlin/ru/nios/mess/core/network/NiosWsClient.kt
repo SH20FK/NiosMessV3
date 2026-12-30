@@ -16,6 +16,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -50,13 +51,9 @@ class WsActionException(val action: String, override val message: String) : Exce
 /**
  * Persistent encrypted WebSocket transport for `wss://ni-os.ru/ws`.
  *
- * Uses the Rust UniFFI core for X25519 + HKDF-SHA256 + AES-256-GCM frame encryption,
- * silently renews expired 24-hour messenger sessions using the stored 30-day Nios ID
- * central session, and handles both `message_edited` and `edit_message` server events.
  */
 class NiosWsClient(
     private val httpClient: OkHttpClient,
-    private val authClient: NiosIdAuthClient,
     private val vault: AndroidKeyStoreVault,
     private val wsUrl: String = "wss://ni-os.ru/ws",
 ) {
@@ -70,7 +67,6 @@ class NiosWsClient(
     val events: SharedFlow<WsPushEvent> = _events.asSharedFlow()
 
     private val pending = ConcurrentHashMap<String, CompletableDeferred<Result<JsonElement>>>()
-    private val refreshMutex = Mutex()
     private val connectMutex = Mutex()
     private val shouldReconnect = AtomicBoolean(false)
 
@@ -86,36 +82,62 @@ class NiosWsClient(
     @Volatile
     private var activeSession: StoredSession? = null
 
+    val accountId: Long? get() = activeSession?.userId
+
     private var heartbeatJob: Job? = null
     private var reconnectJob: Job? = null
     private var reconnectAttempt = 0
     private var handshakeDeferred: CompletableDeferred<Unit>? = null
 
-    suspend fun startSession(session: StoredSession? = null) {
+    suspend fun startSession(session: StoredSession) {
+        if (webSocket != null || shouldReconnect.get()) return
+        activeSession = session
         shouldReconnect.set(true)
-        if (session != null) {
-            activeSession = session
-            vault.saveSession(session)
-        } else if (activeSession == null) {
-            activeSession = vault.loadSession()
-        }
-        if (activeSession == null) {
-            _connectionState.value = WsConnectionState.AuthRequired("Требуется вход в Nios ID")
-            return
-        }
         connectInternal()
+    }
+
+    /** The device grant is transient. Persist only the messenger session returned by /ws. */
+    suspend fun signIn(oauthToken: String, onAccountChange: suspend () -> Unit) {
+        disconnect()
+        try {
+            connectInternal()
+            withTimeout(20_000) { checkNotNull(handshakeDeferred).await() }
+            _connectionState.value = WsConnectionState.Authenticating
+            val reply = sendRawRequest(
+                "login_nios_id", loginPayload(oauthToken), includeToken = false,
+            ).getOrThrow()
+            val login = json.decodeFromJsonElement<WsLoginNiosIdResult>(reply)
+            require(login.accessToken.isNotBlank() && login.userId > 0)
+            val previous = vault.loadSession()
+            if (previous?.userId != login.userId) onAccountChange()
+            val session = StoredSession(
+                messengerToken = login.accessToken, userId = login.userId,
+                niosId = login.niosId, username = login.username, displayName = login.displayName,
+                identity = previous?.takeIf { it.userId == login.userId }?.identity,
+            )
+            vault.saveSession(session)
+            activeSession = session
+            shouldReconnect.set(true)
+            finishBootstrap()
+        } catch (e: Exception) {
+            if (_connectionState.value !is WsConnectionState.RegionUnavailable) disconnect()
+            throw e
+        }
     }
 
     fun disconnect(stopReconnect: Boolean = true) {
         if (stopReconnect) {
+            activeSession = null
             shouldReconnect.set(false)
             reconnectJob?.cancel()
             reconnectJob = null
         }
         heartbeatJob?.cancel()
         heartbeatJob = null
-        webSocket?.close(1000, "Client disconnect")
+        val previous = webSocket
         webSocket = null
+        previous?.close(1000, "Client disconnect")
+        handshakeDeferred?.completeExceptionally(SignInFailure("Соединение закрыто"))
         transportKeyB64 = null
         clientWsPrivateB64 = null
         failAllPending(WsActionException("connection", "Соединение закрыто"))
@@ -125,7 +147,7 @@ class NiosWsClient(
     }
 
     suspend fun getCurrentSession(): StoredSession? {
-        return activeSession ?: vault.loadSession()?.also { activeSession = it }
+        return activeSession
     }
 
     private suspend fun connectInternal() = connectMutex.withLock {
@@ -144,15 +166,21 @@ class NiosWsClient(
         val request = Request.Builder().url(wsUrl).build()
         val socket = httpClient.newWebSocket(request, Listener())
         webSocket = socket
+        if (shouldReconnect.get()) scope.launch {
+            delay(20_000)
+            if (socket === webSocket && transportKeyB64 == null) handleDisconnect()
+        }
     }
 
     private inner class Listener : WebSocketListener() {
         override fun onOpen(webSocket: WebSocket, response: Response) {
+            if (webSocket !== this@NiosWsClient.webSocket) return
             _connectionState.value = WsConnectionState.Handshaking
         }
 
         override fun onMessage(webSocket: WebSocket, text: String) {
-            scope.launch { handleIncoming(text) }
+            if (webSocket !== this@NiosWsClient.webSocket) return
+            scope.launch { if (webSocket === this@NiosWsClient.webSocket) handleIncoming(text) }
         }
 
         override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
@@ -160,7 +188,9 @@ class NiosWsClient(
         }
 
         override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+            if (webSocket !== this@NiosWsClient.webSocket) return
             if (code == 4403) {
+                handshakeDeferred?.completeExceptionally(SignInFailure("Регион недоступен"))
                 shouldReconnect.set(false)
                 _connectionState.value = WsConnectionState.RegionUnavailable("https://ni-os.ru/id/appeal")
                 return
@@ -169,14 +199,18 @@ class NiosWsClient(
         }
 
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+            if (webSocket !== this@NiosWsClient.webSocket) return
             handleDisconnect()
         }
     }
 
     private fun handleDisconnect() {
+        handshakeDeferred?.completeExceptionally(SignInFailure("Не удалось подключиться к NiosMess."))
         heartbeatJob?.cancel()
         heartbeatJob = null
+        val stale = webSocket
         webSocket = null
+        stale?.cancel()
         transportKeyB64 = null
         clientWsPrivateB64 = null
         failAllPending(WsActionException("connection", "Соединение потеряно"))
@@ -239,7 +273,12 @@ class NiosWsClient(
                         transportKeyB64 = key
                         clientWsPrivateB64 = null
                         handshakeDeferred?.complete(Unit)
-                        scope.launch { authenticateAndBootstrap() }
+                        if (shouldReconnect.get()) scope.launch {
+                            val socket = webSocket
+                            runCatching { authenticateAndBootstrap() }.onFailure {
+                                if (socket === webSocket && shouldReconnect.get()) handleDisconnect()
+                            }
+                        }
                     }
                     .onFailure {
                         handleDisconnect()
@@ -265,67 +304,42 @@ class NiosWsClient(
     }
 
     private suspend fun authenticateAndBootstrap() {
+        val socket = webSocket ?: return
         _connectionState.value = WsConnectionState.Authenticating
-        val session = getCurrentSession()
-        if (session == null) {
-            _connectionState.value = WsConnectionState.AuthRequired("Войдите через Nios ID")
-            return
-        }
-
-        try {
-            if (session.messengerToken.isNullOrBlank()) {
-                renewMessengerSession(session)
-            } else {
-                // Validate existing 24h session with me_info
-                val meRes = sendRawRequest("me_info", JsonObject(emptyMap()), includeToken = true)
-                if (meRes.isFailure && isSessionExpiredError(meRes.exceptionOrNull()?.message)) {
-                    renewMessengerSession(session)
-                } else if (meRes.isSuccess) {
-                    val meObj = meRes.getOrNull()?.jsonObject
-                    val uid = meObj?.get("id")?.jsonPrimitive?.longOrNull ?: session.userId
-                    val uname = meObj?.get("username")?.jsonPrimitive?.contentOrNull ?: session.username
-                    val dname = meObj?.get("display_name")?.jsonPrimitive?.contentOrNull ?: session.displayName
-                    val updated = session.copy(userId = uid, username = uname, displayName = dname)
-                    activeSession = updated
-                    vault.saveSession(updated)
-                }
+        val session = activeSession ?: return
+        val result = sendRawRequest("me_info", JsonObject(emptyMap()), includeToken = true)
+        if (socket !== webSocket) return
+        when {
+            isSessionExpiredError(result.exceptionOrNull()?.message) -> expireSession()
+            result.isFailure -> handleDisconnect()
+            else -> {
+                val me = result.getOrNull() as? JsonObject
+                val updated = session.copy(
+                    userId = me?.get("id")?.jsonPrimitive?.longOrNull ?: session.userId,
+                    username = me?.get("username")?.jsonPrimitive?.contentOrNull ?: session.username,
+                    displayName = me?.get("display_name")?.jsonPrimitive?.contentOrNull ?: session.displayName,
+                )
+                activeSession = updated
+                vault.saveSession(updated)
+                finishBootstrap()
             }
-
-            ensureDeviceKeysAndE2ee()
-            reconnectAttempt = 0
-            _connectionState.value = WsConnectionState.Connected
-            startHeartbeat()
-        } catch (e: AuthSessionExpiredException) {
-            shouldReconnect.set(false)
-            vault.clearSession()
-            activeSession = null
-            _connectionState.value = WsConnectionState.AuthRequired(e.message ?: "Сессия Nios ID истекла")
-        } catch (_: Exception) {
-            handleDisconnect()
         }
     }
 
-    private suspend fun renewMessengerSession(session: StoredSession) = refreshMutex.withLock {
-        val oauthToken = authClient.mintNativeOAuthAccessToken(session.centralSessionToken).getOrThrow()
-        val res = sendRawRequest(
-            action = "login_nios_id",
-            payload = buildJsonObject {
-                put("oauth_access_token", oauthToken)
-                put("device_info", "NiosMess V3 Android")
-            },
-            includeToken = false,
-        ).getOrThrow()
+    private suspend fun finishBootstrap() {
+        val socket = webSocket ?: throw SignInFailure("Соединение прервано.")
+        withContext(Dispatchers.IO) { ensureDeviceKeysAndE2ee() }
+        if (socket !== webSocket || !shouldReconnect.get()) throw SignInFailure("Соединение прервано.")
+        reconnectAttempt = 0
+        _connectionState.value = WsConnectionState.Connected
+        startHeartbeat()
+    }
 
-        val login = json.decodeFromJsonElement<WsLoginNiosIdResult>(res)
-        val updated = session.copy(
-            messengerToken = login.accessToken,
-            userId = login.userId,
-            niosId = login.niosId ?: session.niosId,
-            username = login.username.ifBlank { session.username },
-            displayName = login.displayName.ifBlank { session.displayName },
-        )
-        activeSession = updated
-        vault.saveSession(updated)
+    private suspend fun expireSession() {
+        val expired = activeSession ?: return
+        disconnect()
+        vault.saveSession(expired.copy(messengerToken = null))
+        _connectionState.value = WsConnectionState.AuthRequired("Сессия истекла. Войдите снова.")
     }
 
     private suspend fun ensureDeviceKeysAndE2ee() {
@@ -384,7 +398,7 @@ class NiosWsClient(
                 },
                 includeToken = true,
             )
-            if (regRes.isSuccess) {
+            if (regRes.isSuccess && activeSession?.userId == userId) {
                 val updated = (activeSession ?: session).copy(
                     identity = identity.copy(registeredOnServer = true),
                 )
@@ -409,21 +423,11 @@ class NiosWsClient(
         payload: JsonObject = JsonObject(emptyMap()),
         timeoutMs: Long = 15_000L,
     ): Result<JsonElement> {
+        val current = webSocket
         val first = sendRawRequest(action, payload, includeToken = true, timeoutMs = timeoutMs)
-        if (first.isFailure && isSessionExpiredError(first.exceptionOrNull()?.message)) {
-            val session = getCurrentSession() ?: return first
-            return try {
-                renewMessengerSession(session)
-                sendRawRequest(action, payload, includeToken = true, timeoutMs = timeoutMs)
-            } catch (e: AuthSessionExpiredException) {
-                shouldReconnect.set(false)
-                vault.clearSession()
-                activeSession = null
-                _connectionState.value = WsConnectionState.AuthRequired(e.message ?: "Сессия Nios ID истекла")
-                Result.failure(e)
-            } catch (e: Exception) {
-                Result.failure(e)
-            }
+        if (current !== webSocket) return Result.failure(WsActionException(action, "Соединение изменилось"))
+        if (first.isFailure && action != "kick_session" && isSessionExpiredError(first.exceptionOrNull()?.message)) {
+            expireSession()
         }
         return first
     }
@@ -517,9 +521,7 @@ class NiosWsClient(
                 _events.tryEmit(WsPushEvent.RegionUnavailable(appeal))
             }
             "error" -> if (isSessionExpiredError(error)) {
-                scope.launch {
-                    activeSession?.let { runCatching { renewMessengerSession(it) } }
-                }
+                scope.launch { expireSession() }
             }
         }
     }
@@ -534,13 +536,19 @@ class NiosWsClient(
     }
 
     companion object {
+        internal fun loginPayload(token: String) = buildJsonObject {
+            put("oauth_access_token", token)
+            put("device_info", "NiosMess V3 Android")
+        }
+
         internal fun isSessionExpiredError(message: String?): Boolean {
             if (message.isNullOrBlank()) return false
             val lower = message.lowercase()
             return "session expired" in lower ||
                 "session not found" in lower ||
                 "unauthorized" in lower ||
-                "niosid authorization required" in lower
+                "niosid authorization required" in lower ||
+                "niosid session is invalid or expired" in lower
         }
     }
 }

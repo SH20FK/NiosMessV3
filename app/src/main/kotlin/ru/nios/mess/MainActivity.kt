@@ -3,6 +3,7 @@
 package ru.nios.mess
 
 import android.os.Bundle
+import androidx.compose.animation.Crossfade
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -12,9 +13,10 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
-import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -76,7 +78,7 @@ class MainActivity : ComponentActivity() {
 
             LaunchedEffect(Unit) {
                 val existing = vault.loadSession()
-                if (existing != null) {
+                if (existing != null && !existing.messengerToken.isNullOrBlank()) {
                     wsClient.startSession(existing)
                     rootState = AppRootState.WORKSPACE
                 } else {
@@ -86,6 +88,7 @@ class MainActivity : ComponentActivity() {
 
             LaunchedEffect(connectionState) {
                 when (connectionState) {
+                    WsConnectionState.Connected -> rootState = AppRootState.WORKSPACE
                     is WsConnectionState.AuthRequired -> rootState = AppRootState.AUTH
                     is WsConnectionState.RegionUnavailable -> rootState = AppRootState.REGION_BLOCKED
                     else -> Unit
@@ -97,46 +100,49 @@ class MainActivity : ComponentActivity() {
                 dynamicColor = appearance.dynamicColor,
                 amoledBlack = appearance.amoledBlack,
             ) {
-                when (rootState) {
-                    AppRootState.LOADING -> {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .background(MaterialTheme.colorScheme.surface),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            LoadingIndicator()
+                Crossfade(rootState, animationSpec = MaterialTheme.motionScheme.slowEffectsSpec(), label = "session") { screen ->
+                    when (screen) {
+                        AppRootState.LOADING -> {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .background(MaterialTheme.colorScheme.surface),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                ru.nios.mess.core.designsystem.NiosLogoMark(Modifier.size(96.dp), MaterialTheme.colorScheme.primary)
+                            }
                         }
-                    }
 
-                    AppRootState.AUTH -> {
-                        val authVm: AuthViewModel = hiltViewModel()
-                        AuthScreen(
-                            viewModel = authVm,
-                            onAuthenticated = { rootState = AppRootState.WORKSPACE },
-                        )
-                    }
+                        AppRootState.AUTH -> {
+                            val authVm: AuthViewModel = hiltViewModel()
+                            AuthScreen(
+                                viewModel = authVm,
+                                sessionError = (connectionState as? WsConnectionState.AuthRequired)?.reason,
+                            )
+                        }
 
-                    AppRootState.WORKSPACE -> {
-                        val wsVm: WorkspaceViewModel = hiltViewModel()
-                        WorkspaceShell(
-                            viewModel = wsVm,
-                            appearance = appearance,
-                            onSetDynamicColor = { enabled ->
-                                scope.launch { appearanceStore.setDynamicColor(enabled) }
-                            },
-                            onSetThemeMode = { mode ->
-                                scope.launch { appearanceStore.setThemeMode(mode.name) }
-                            },
-                            onSetAmoledBlack = { enabled ->
-                                scope.launch { appearanceStore.setAmoledBlack(enabled) }
-                            },
-                            onLoggedOut = { rootState = AppRootState.AUTH },
-                        )
-                    }
+                        AppRootState.WORKSPACE -> {
+                            val accountId = remember { wsClient.accountId }
+                            val wsVm: WorkspaceViewModel = hiltViewModel(key = "workspace-$accountId")
+                            WorkspaceShell(
+                                viewModel = wsVm,
+                                appearance = appearance,
+                                onSetDynamicColor = { enabled ->
+                                    scope.launch { appearanceStore.setDynamicColor(enabled) }
+                                },
+                                onSetThemeMode = { mode ->
+                                    scope.launch { appearanceStore.setThemeMode(mode.name) }
+                                },
+                                onSetAmoledBlack = { enabled ->
+                                    scope.launch { appearanceStore.setAmoledBlack(enabled) }
+                                },
+                                onLoggedOut = { rootState = AppRootState.AUTH },
+                            )
+                        }
 
-                    AppRootState.REGION_BLOCKED -> {
-                        RegionUnavailableScreen()
+                        AppRootState.REGION_BLOCKED -> {
+                            RegionUnavailableScreen()
+                        }
                     }
                 }
             }
@@ -146,11 +152,12 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 private fun RegionUnavailableScreen() {
+    val uriHandler = androidx.compose.ui.platform.LocalUriHandler.current
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.surface)
-            .padding(28.dp),
+            .safeDrawingPadding().padding(24.dp),
         contentAlignment = Alignment.Center,
     ) {
         Column(
@@ -164,11 +171,14 @@ private fun RegionUnavailableScreen() {
                 textAlign = TextAlign.Center,
             )
             Text(
-                text = "Подробности и апелляция доступны на ni-os.ru/id/appeal",
+                text = "Здесь можно узнать причину и подать апелляцию.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center,
             )
+            androidx.compose.material3.FilledTonalButton(onClick = { uriHandler.openUri("https://ni-os.ru/id/appeal") }) {
+                Text("Перейти в Nios ID")
+            }
         }
     }
 }

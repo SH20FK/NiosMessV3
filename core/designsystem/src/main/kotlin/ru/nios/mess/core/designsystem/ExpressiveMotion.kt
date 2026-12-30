@@ -6,34 +6,23 @@ import android.os.Build
 import android.provider.Settings
 import android.view.HapticFeedbackConstants
 import android.view.View
-import androidx.activity.compose.PredictiveBackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.AnimationVector1D
-import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
@@ -41,21 +30,39 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.lerp
-import kotlin.coroutines.cancellation.CancellationException
+
+internal val LocalReducedMotion = androidx.compose.runtime.compositionLocalOf { false }
 
 @Composable
-fun rememberReducedMotion(): Boolean {
-    val context = LocalContext.current
-    return remember(context) {
-        Settings.Global.getFloat(
-            context.contentResolver,
-            Settings.Global.ANIMATOR_DURATION_SCALE,
-            1f,
-        ) == 0f
+internal fun observeReducedMotion(): Boolean {
+    val resolver = LocalContext.current.contentResolver
+    fun disabled() = Settings.Global.getFloat(resolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f
+    val reduced = remember(resolver) { mutableStateOf(disabled()) }
+    androidx.compose.runtime.DisposableEffect(resolver) {
+        val observer = object : android.database.ContentObserver(android.os.Handler(android.os.Looper.getMainLooper())) {
+            override fun onChange(selfChange: Boolean) { reduced.value = disabled() }
+        }
+        resolver.registerContentObserver(Settings.Global.getUriFor(Settings.Global.ANIMATOR_DURATION_SCALE), false, observer)
+        onDispose { resolver.unregisterContentObserver(observer) }
+    }
+    return reduced.value
+}
+
+@Composable
+fun rememberReducedMotion(): Boolean = LocalReducedMotion.current
+
+@Composable
+fun Modifier.enterScreen(): Modifier {
+    if (rememberReducedMotion()) return this
+    val progress = remember { Animatable(0f) }
+    val spatial = MaterialTheme.motionScheme.slowSpatialSpec<Float>()
+    LaunchedEffect(Unit) { progress.animateTo(1f, spatial) }
+    return graphicsLayer {
+        translationY = 24.dp.toPx() * (1f - progress.value)
+        scaleX = 0.94f + 0.06f * progress.value
+        scaleY = scaleX
     }
 }
 
@@ -106,7 +113,6 @@ fun Modifier.statePulse(key: Any?, squash: Float = 0.96f): Modifier {
     }
 }
 
-private class RollDirection(var last: String, var dir: Int)
 
 @Composable
 fun DigitRoll(
@@ -115,16 +121,14 @@ fun DigitRoll(
     modifier: Modifier = Modifier,
     color: androidx.compose.ui.graphics.Color = androidx.compose.ui.graphics.Color.Unspecified,
     contentDescription: String = text,
-    staggerMillis: Int = 28,
 ) {
-    val holder = remember { RollDirection(text, 1) }
+    val previous = remember { mutableStateOf(text) }
     val dir = remember(text) {
-        val a = holder.last.filter(Char::isDigit).toLongOrNull()
-        val b = text.filter(Char::isDigit).toLongOrNull()
-        holder.dir = if (a == null || b == null || b >= a) 1 else -1
-        holder.last = text
-        holder.dir
+        val before = previous.value.filter(Char::isDigit).toLongOrNull() ?: 0L
+        val after = text.filter(Char::isDigit).toLongOrNull() ?: 0L
+        if (after < before) -1 else 1
     }
+    androidx.compose.runtime.SideEffect { previous.value = text }
     val spatial = MaterialTheme.motionScheme.defaultSpatialSpec<IntOffset>()
     val effects = MaterialTheme.motionScheme.defaultEffectsSpec<Float>()
     val reduced = rememberReducedMotion()
@@ -135,13 +139,12 @@ fun DigitRoll(
                 AnimatedContent(
                     targetState = char,
                     transitionSpec = {
-                        val delay = fromRight * staggerMillis
                         val transform = if (reduced) {
                             fadeIn(effects) togetherWith fadeOut(effects)
                         } else {
-                            (slideInVertically(spatial) { h -> h * dir } + fadeIn(tween(90, delay))) togetherWith
-                                (slideOutVertically(tween(170, delay, FastOutSlowInEasing)) { h -> -h * dir } +
-                                    fadeOut(tween(110, delay)))
+                            (slideInVertically(spatial) { h -> h * dir } + fadeIn(effects)) togetherWith
+                                (slideOutVertically(spatial) { h -> -h * dir } +
+                                    fadeOut(effects))
                         }
                         transform using SizeTransform(clip = true)
                     },
@@ -152,49 +155,4 @@ fun DigitRoll(
             }
         }
     }
-}
-
-@Composable
-fun rememberBreathing(periodMillis: Int = 2800): Float {
-    if (rememberReducedMotion()) return 0f
-    val transition = rememberInfiniteTransition(label = "breathing")
-    val value by transition.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            tween(periodMillis / 2, easing = FastOutSlowInEasing),
-            RepeatMode.Reverse,
-        ),
-        label = "breathing",
-    )
-    return value
-}
-
-@Composable
-fun rememberPredictiveBackProgress(
-    enabled: Boolean,
-    onBack: () -> Unit,
-): Animatable<Float, AnimationVector1D> {
-    val progress = remember { Animatable(0f) }
-    val spring = MaterialTheme.motionScheme.fastSpatialSpec<Float>()
-    val currentOnBack by rememberUpdatedState(onBack)
-    LaunchedEffect(enabled) { if (enabled) progress.snapTo(0f) }
-    PredictiveBackHandler(enabled = enabled) { events ->
-        try {
-            events.collect { event -> progress.snapTo(event.progress) }
-            currentOnBack()
-        } catch (_: CancellationException) {
-            progress.animateTo(0f, spring)
-        }
-    }
-    return progress
-}
-
-fun Modifier.predictiveBack(progress: Float, cornerRadius: Dp = 28.dp): Modifier = graphicsLayer {
-    val scale = 1f - 0.09f * progress
-    scaleX = scale
-    scaleY = scale
-    translationX = 8.dp.toPx() * progress
-    shape = RoundedCornerShape(lerp(0.dp, cornerRadius, progress))
-    clip = progress > 0f
 }

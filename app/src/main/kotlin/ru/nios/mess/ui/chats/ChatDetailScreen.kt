@@ -3,6 +3,11 @@
 package ru.nios.mess.ui.chats
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.core.animateDpAsState
+import ru.nios.mess.core.designsystem.statePulse
+import ru.nios.mess.core.designsystem.rememberReducedMotion
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -29,6 +34,15 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.time.format.FormatStyle
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Reply
@@ -66,9 +80,7 @@ import ru.nios.mess.core.designsystem.NiosEntityKind
 import ru.nios.mess.core.designsystem.NiosHaptic
 import ru.nios.mess.core.designsystem.NiosThemeDefaults
 import ru.nios.mess.core.designsystem.ShapeMorphAvatar
-import ru.nios.mess.core.designsystem.predictiveBack
 import ru.nios.mess.core.designsystem.rememberNiosHaptics
-import ru.nios.mess.core.designsystem.rememberPredictiveBackProgress
 
 @Composable
 fun ChatDetailScreen(
@@ -80,7 +92,7 @@ fun ChatDetailScreen(
     showBackButton: Boolean,
     parseReactions: (String) -> Map<String, Int>,
     onBack: () -> Unit,
-    onSendMessage: (String, Long?) -> Unit,
+    onSendMessage: (String, Long?, (Boolean) -> Unit) -> Unit,
     onNotifyTyping: () -> Unit,
     onDeleteMessage: (Long) -> Unit,
     onReact: (Long, String) -> Unit,
@@ -88,9 +100,12 @@ fun ChatDetailScreen(
     modifier: Modifier = Modifier,
 ) {
     val haptics = rememberNiosHaptics()
-    val backProgress = rememberPredictiveBackProgress(enabled = showBackButton, onBack = onBack)
+    val reduced = rememberReducedMotion()
+    val motion = MaterialTheme.motionScheme
 
-    var draft by remember { mutableStateOf("") }
+    var draft by rememberSaveable { mutableStateOf("") }
+    var sending by remember { mutableStateOf(false) }
+    val byId = remember(messages) { messages.associateBy { it.id } }
     var replyTo by remember { mutableStateOf<MessageEntity?>(null) }
     var showSecuritySheet by remember { mutableStateOf(false) }
     var lastTypingSentMs by remember { mutableLongStateOf(0L) }
@@ -109,14 +124,14 @@ fun ChatDetailScreen(
     Column(
         modifier = modifier
             .fillMaxSize()
-            .predictiveBack(backProgress.value)
             .background(MaterialTheme.colorScheme.surfaceContainerLow)
             .statusBarsPadding()
             .imePadding(),
     ) {
         // Top app bar
         Surface(
-            color = MaterialTheme.colorScheme.surfaceContainerLow,
+            color = MaterialTheme.colorScheme.surfaceContainerLowest,
+            shape = RoundedCornerShape(bottomStart = 28.dp, bottomEnd = 28.dp),
             modifier = Modifier.fillMaxWidth(),
         ) {
             Row(
@@ -162,7 +177,7 @@ fun ChatDetailScreen(
                             chat?.isSaved == true -> "Личное облако"
                             chat?.isOnline == true -> "в сети"
                             chat?.chatType == "group" && chat.membersCount > 0 -> "${chat.membersCount} участн."
-                            else -> "был(а) недавно"
+                            else -> chat?.username?.let { "@$it" } ?: "не в сети"
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = if (isTyping || chat?.isOnline == true) {
@@ -213,7 +228,7 @@ fun ChatDetailScreen(
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
-                    text = "Напишите первое сообщение",
+                    text = if (chat?.isSaved == true) "Сохраните здесь важное" else "Начните разговор",
                     style = MaterialTheme.typography.bodyLarge,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -225,31 +240,47 @@ fun ChatDetailScreen(
                     .weight(1f)
                     .fillMaxWidth(),
                 contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(2.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.Bottom),
             ) {
                 itemsIndexed(
                     items = messages,
                     key = { _, msg -> msg.id },
+                    contentType = { _, msg -> msg.msgType },
                 ) { index, msg ->
                     val isOwn = ownUserId != null && msg.senderId == ownUserId
                     val olderMsg = messages.getOrNull(index + 1)
                     val newerMsg = messages.getOrNull(index - 1)
-                    val sameAsOlder = olderMsg?.senderId == msg.senderId
-                    val sameAsNewer = newerMsg?.senderId == msg.senderId
+                    val day = remember(msg.sentAt) { messageDay(msg.sentAt) }
+                    val dayStart = day != remember(olderMsg?.sentAt) { messageDay(olderMsg?.sentAt) }
+                    val sameAsOlder = !dayStart && olderMsg?.senderId == msg.senderId
+                    val sameAsNewer = newerMsg?.senderId == msg.senderId && day == remember(newerMsg.sentAt) { messageDay(newerMsg.sentAt) }
 
-                    MessageBubbleItem(
-                        message = msg,
-                        isOwn = isOwn,
-                        sameAsOlder = sameAsOlder,
-                        sameAsNewer = sameAsNewer,
-                        reactions = parseReactions(msg.reactionsJson),
-                        onReply = { replyTo = msg },
-                        onReact = { emoji -> onReact(msg.id, emoji) },
-                        onDelete = { onDeleteMessage(msg.id) },
-                        modifier = Modifier
-                            .padding(top = if (sameAsOlder) 0.dp else 8.dp)
-                            .animateItem(placementSpec = MaterialTheme.motionScheme.defaultSpatialSpec()),
-                    )
+                    Column(Modifier.fillMaxWidth().animateItem(
+                        fadeInSpec = motion.defaultEffectsSpec(),
+                        placementSpec = if (reduced) null else motion.defaultSpatialSpec(),
+                        fadeOutSpec = motion.fastEffectsSpec(),
+                    )) {
+                        if (dayStart && day != null) {
+                            Surface(Modifier.align(Alignment.CenterHorizontally).padding(vertical = 12.dp),
+                                shape = CircleShape, color = MaterialTheme.colorScheme.surfaceContainerHigh) {
+                                Text(day, Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                                    style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
+                        MessageBubbleItem(
+                            message = msg,
+                            quoted = msg.replyToId?.let(byId::get),
+                            showSender = chat?.chatType == "group" && !isOwn && !sameAsOlder,
+                            isOwn = isOwn,
+                            sameAsOlder = sameAsOlder,
+                            sameAsNewer = sameAsNewer,
+                            reactions = remember(msg.reactionsJson) { parseReactions(msg.reactionsJson) },
+                            onReply = { replyTo = msg },
+                            onReact = { emoji -> onReact(msg.id, emoji) },
+                            onDelete = { onDeleteMessage(msg.id) },
+                            modifier = Modifier.padding(top = if (sameAsOlder) 0.dp else 8.dp),
+                        )
+                    }
                 }
             }
         }
@@ -257,8 +288,10 @@ fun ChatDetailScreen(
         // Reply bar
         AnimatedVisibility(
             visible = replyTo != null,
-            enter = fadeIn(MaterialTheme.motionScheme.fastEffectsSpec()),
-            exit = fadeOut(MaterialTheme.motionScheme.fastEffectsSpec()),
+            enter = if (reduced) fadeIn(motion.fastEffectsSpec()) else
+                expandVertically(motion.defaultSpatialSpec()) + fadeIn(motion.defaultEffectsSpec()),
+            exit = if (reduced) fadeOut(motion.fastEffectsSpec()) else
+                shrinkVertically(motion.defaultSpatialSpec()) + fadeOut(motion.fastEffectsSpec()),
         ) {
             val target = replyTo
             if (target != null) {
@@ -350,12 +383,13 @@ fun ChatDetailScreen(
                         ),
                         cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
                         maxLines = 5,
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.fillMaxWidth().semantics { contentDescription = "Сообщение" },
                     )
                 }
             }
 
-            val canSend = draft.isNotBlank()
+            val canSend = draft.isNotBlank() && !sending
+            val radius by animateDpAsState(if (canSend) 16.dp else 26.dp, motion.fastSpatialSpec(), label = "sendCorner")
             val sendBg by animateColorAsState(
                 targetValue = if (canSend) {
                     MaterialTheme.colorScheme.primary
@@ -376,19 +410,23 @@ fun ChatDetailScreen(
             )
 
             Surface(
+                enabled = canSend,
                 color = sendBg,
-                shape = if (canSend) RoundedCornerShape(18.dp) else CircleShape,
+                shape = RoundedCornerShape(radius),
                 onClick = {
                     if (canSend) {
                         haptics(NiosHaptic.Tap)
                         val textToSend = draft
                         val replyId = replyTo?.id
-                        draft = ""
-                        replyTo = null
-                        onSendMessage(textToSend, replyId)
+                        sending = true
+                        onSendMessage(textToSend, replyId) { success ->
+                            sending = false
+                            if (success && draft == textToSend) draft = ""
+                            if (success && replyTo?.id == replyId) replyTo = null
+                        }
                     }
                 },
-                modifier = Modifier.size(52.dp),
+                modifier = Modifier.size(52.dp).statePulse(canSend),
             ) {
                 Box(contentAlignment = Alignment.Center) {
                     Icon(
@@ -410,20 +448,20 @@ fun ChatDetailScreen(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 24.dp)
+                    .verticalScroll(rememberScrollState()).padding(horizontal = 24.dp)
                     .padding(bottom = 28.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 Text(
-                    text = "Сквозное шифрование",
+                    text = "Защита чата",
                     style = MaterialTheme.typography.headlineSmall,
                     color = MaterialTheme.colorScheme.onSurface,
                 )
                 Text(
                     text = if (securityInfo?.required == true || chat?.isSecret == true) {
-                        "Сообщения шифруются ядром Rust (X25519 + HKDF-SHA256 + AES-256-GCM) с подписью Ed25519."
+                        "Для этого чата требуется сквозное шифрование. Сравните отпечатки ключей с собеседником."
                     } else {
-                        "Транспорт WebSocket защищён X25519 + AES-256-GCM. Для этого типа чата сквозное шифрование сообщений не требуется."
+                        "Сквозное шифрование не подтверждено. Соединение с сервером зашифровано."
                     },
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -486,6 +524,8 @@ fun ChatDetailScreen(
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun MessageBubbleItem(
+    quoted: MessageEntity?,
+    showSender: Boolean,
     message: MessageEntity,
     isOwn: Boolean,
     sameAsOlder: Boolean,
@@ -498,8 +538,8 @@ private fun MessageBubbleItem(
 ) {
     var menuOpen by remember { mutableStateOf(false) }
 
-    val big = 22.dp
-    val small = 6.dp
+    val big = 20.dp
+    val small = 4.dp
     val shape = if (isOwn) {
         RoundedCornerShape(
             topStart = big,
@@ -517,12 +557,12 @@ private fun MessageBubbleItem(
     }
 
     val bubbleColor = if (isOwn) {
-        MaterialTheme.colorScheme.primaryContainer
+        MaterialTheme.colorScheme.primary
     } else {
         MaterialTheme.colorScheme.surfaceContainerLowest
     }
     val textColor = if (isOwn) {
-        MaterialTheme.colorScheme.onPrimaryContainer
+        MaterialTheme.colorScheme.onPrimary
     } else {
         MaterialTheme.colorScheme.onSurface
     }
@@ -539,7 +579,7 @@ private fun MessageBubbleItem(
                     .widthIn(max = 310.dp)
                     .clip(shape)
                     .combinedClickable(
-                        onClick = {},
+                        onClick = { menuOpen = true },
                         onLongClick = { menuOpen = true },
                     ),
             ) {
@@ -547,6 +587,17 @@ private fun MessageBubbleItem(
                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
+                    if (showSender && message.senderDisplayName.isNotBlank()) {
+                        Text(message.senderDisplayName, style = MaterialTheme.typography.labelLargeEmphasized,
+                            color = MaterialTheme.colorScheme.secondary)
+                    }
+                    if (message.replyToId != null) {
+                        Surface(color = textColor.copy(alpha = 0.12f), shape = MaterialTheme.shapes.medium) {
+                            Text(quoted?.text ?: "Ответ на сообщение", Modifier.padding(8.dp),
+                                style = MaterialTheme.typography.bodySmall, color = textColor,
+                                maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
                     Text(
                         text = message.text,
                         style = MaterialTheme.typography.bodyLarge,
@@ -567,9 +618,9 @@ private fun MessageBubbleItem(
                             )
                         }
                         Text(
-                            text = formatShortTime(message.sentAt),
+                            text = remember(message.sentAt) { formatShortTime(message.sentAt) },
                             style = MaterialTheme.typography.labelSmall,
-                            color = textColor.copy(alpha = 0.7f),
+                            color = textColor.copy(alpha = 0.92f),
                         )
                     }
 
@@ -615,7 +666,7 @@ private fun MessageBubbleItem(
                         ) {
                             Text(
                                 text = emoji,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
                             )
                         }
                     }
@@ -647,4 +698,10 @@ private fun MessageBubbleItem(
             }
         }
     }
+}
+
+private val dateFormat = DateTimeFormatter.ofLocalizedDate(FormatStyle.MEDIUM)
+
+private fun messageDay(iso: String?): String? = iso?.let {
+    runCatching { Instant.parse(it).atZone(ZoneId.systemDefault()).format(dateFormat) }.getOrNull()
 }

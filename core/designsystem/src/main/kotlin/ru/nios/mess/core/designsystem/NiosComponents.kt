@@ -4,6 +4,13 @@ package ru.nios.mess.core.designsystem
 
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Bookmark
+import androidx.compose.material3.Icon
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -64,19 +71,25 @@ fun ShapeMorphAvatar(
         CircleShape
     } else {
         when (entityKind) {
-            NiosEntityKind.DIRECT -> MaterialShapes.Puffy.toShape()
+            NiosEntityKind.DIRECT -> CircleShape
             NiosEntityKind.GROUP -> MaterialShapes.Cookie9Sided.toShape()
             NiosEntityKind.CHANNEL -> MaterialShapes.Clover4Leaf.toShape()
             NiosEntityKind.SAVED -> MaterialShapes.Sunny.toShape()
         }
     }
 
+    val palette = MaterialTheme.colorScheme
+    val (initialBg, initialFg) = when (Math.floorMod(displayName.hashCode(), 3)) {
+        0 -> palette.primaryContainer to palette.onPrimaryContainer
+        1 -> palette.secondaryContainer to palette.onSecondaryContainer
+        else -> palette.tertiaryContainer to palette.onTertiaryContainer
+    }
     val containerColor by animateColorAsState(
         targetValue = when (entityKind) {
             NiosEntityKind.SAVED -> MaterialTheme.colorScheme.primaryContainer
             NiosEntityKind.GROUP -> MaterialTheme.colorScheme.secondaryContainer
             NiosEntityKind.CHANNEL -> MaterialTheme.colorScheme.tertiaryContainer
-            NiosEntityKind.DIRECT -> MaterialTheme.colorScheme.surfaceContainerHighest
+            NiosEntityKind.DIRECT -> initialBg
         },
         animationSpec = MaterialTheme.motionScheme.defaultEffectsSpec(),
         label = "avatarBg",
@@ -86,7 +99,7 @@ fun ShapeMorphAvatar(
         NiosEntityKind.SAVED -> MaterialTheme.colorScheme.onPrimaryContainer
         NiosEntityKind.GROUP -> MaterialTheme.colorScheme.onSecondaryContainer
         NiosEntityKind.CHANNEL -> MaterialTheme.colorScheme.onTertiaryContainer
-        NiosEntityKind.DIRECT -> MaterialTheme.colorScheme.onSurface
+        NiosEntityKind.DIRECT -> initialFg
     }
 
     val initials = remember(displayName) {
@@ -106,20 +119,19 @@ fun ShapeMorphAvatar(
                 .background(containerColor),
             contentAlignment = Alignment.Center,
         ) {
-            if (!avatarUrl.isNullOrBlank()) {
-                AsyncImage(
-                    model = avatarUrl,
-                    contentDescription = displayName,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxSize(),
-                )
+            if (entityKind == NiosEntityKind.SAVED) {
+                Icon(Icons.Rounded.Bookmark, null, tint = contentColor)
             } else {
-                Text(
-                    text = initials,
-                    style = MaterialTheme.typography.titleMedium,
-                    color = contentColor,
-                    maxLines = 1,
-                )
+                Text(initials, style = MaterialTheme.typography.titleMediumEmphasized,
+                    color = contentColor, maxLines = 1)
+                if (!avatarUrl.isNullOrBlank() && !avatarUrl.endsWith("/avatars/default.jpg")) {
+                    AsyncImage(
+                        model = if (avatarUrl.startsWith("/")) "https://ni-os.ru$avatarUrl" else avatarUrl,
+                        contentDescription = null,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
             }
         }
 
@@ -151,8 +163,10 @@ fun <T> ConnectedFilterGroup(
     modifier: Modifier = Modifier,
 ) {
     val haptics = rememberNiosHaptics()
+    val scroll = LocalDensity.current.fontScale > 1.1f ||
+        androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp < 380
     Row(
-        modifier = modifier.fillMaxWidth(),
+        modifier = modifier.fillMaxWidth().then(if (scroll) Modifier.horizontalScroll(rememberScrollState()) else Modifier),
         horizontalArrangement = Arrangement.spacedBy(2.dp),
     ) {
         items.forEachIndexed { index, item ->
@@ -193,7 +207,7 @@ fun <T> ConnectedFilterGroup(
 
             Surface(
                 modifier = Modifier
-                    .weight(1f)
+                    .then(if (scroll) Modifier.widthIn(min = 80.dp) else Modifier.weight(1f))
                     .heightIn(min = 48.dp)
                     .semantics { this.selected = selected }
                     .clip(RoundedCornerShape(topStart = cornerStart, bottomStart = cornerStart, topEnd = cornerEnd, bottomEnd = cornerEnd))
@@ -237,7 +251,7 @@ fun <T> ConnectedFilterGroup(
  */
 fun groupedItemShape(index: Int, count: Int): RoundedCornerShape {
     val big = 28.dp
-    val small = 6.dp
+    val small = 4.dp
     val top = if (index == 0) big else small
     val bottom = if (index == count - 1) big else small
     return RoundedCornerShape(topStart = top, topEnd = top, bottomStart = bottom, bottomEnd = bottom)
@@ -248,7 +262,7 @@ fun GroupedSettingsCard(
     index: Int,
     count: Int,
     modifier: Modifier = Modifier,
-    color: Color = MaterialTheme.colorScheme.surfaceContainerLow,
+    color: Color = MaterialTheme.colorScheme.surfaceContainerLowest,
     onClick: (() -> Unit)? = null,
     content: @Composable RowScope.() -> Unit,
 ) {
@@ -329,8 +343,7 @@ fun ExpressivePrimaryButton(
                 text = text,
                 style = MaterialTheme.typography.titleMedium,
                 color = fg,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
+                textAlign = androidx.compose.ui.text.style.TextAlign.Center,
             )
         }
     }

@@ -35,8 +35,6 @@ data class StoredIdentityKeys(
 
 @Serializable
 data class StoredSession(
-    val centralSessionToken: String,
-    val centralSessionExpiresAt: String,
     val messengerToken: String? = null,
     val userId: Long? = null,
     val niosId: String? = null,

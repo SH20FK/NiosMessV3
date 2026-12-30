@@ -5,34 +5,6 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonObject
 
 @Serializable
-data class NiosIdSessionResponse(
-    @SerialName("access_token") val accessToken: String,
-    @SerialName("token_type") val tokenType: String = "bearer",
-    @SerialName("expires_at") val expiresAt: String,
-)
-
-@Serializable
-data class NiosIdRegisterResponse(
-    val id: String,
-    @SerialName("verification_required") val verificationRequired: Boolean = true,
-)
-
-@Serializable
-data class NiosIdAccountResponse(
-    val id: String,
-    val name: String,
-    val email: String,
-    @SerialName("email_verified") val emailVerified: Boolean,
-    val status: String,
-)
-
-sealed interface LoginOutcome {
-    data class Success(val session: NiosIdSessionResponse) : LoginOutcome
-    data class MfaRequired(val challengeId: String, val detail: String) : LoginOutcome
-    data class Error(val message: String) : LoginOutcome
-}
-
-@Serializable
 data class WsRequestEnvelope(
     val action: String,
     val payload: JsonObject = JsonObject(emptyMap()),

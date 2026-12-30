@@ -2,6 +2,18 @@
 
 package ru.nios.mess.ui.profile
 
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.wrapContentWidth
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.draw.clip
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.material3.AlertDialog
+import coil3.compose.AsyncImage
+import ru.nios.mess.R
+import ru.nios.mess.BuildConfig
+import ru.nios.mess.core.designsystem.NiosLogoMark
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -58,18 +70,31 @@ fun ProfileSettingsScreen(
     val currentMode = runCatching { ThemeMode.valueOf(appearance.themeMode) }
         .getOrDefault(ThemeMode.SYSTEM)
 
+    var confirmLogout by rememberSaveable { mutableStateOf(false) }
+    if (confirmLogout) AlertDialog(
+        onDismissRequest = { confirmLogout = false },
+        title = { Text("Выйти из NiosMess?") },
+        text = { Text("На этом устройстве будут удалены сохранённые чаты и локальные ключи.") },
+        confirmButton = {
+            TextButton(onClick = { confirmLogout = false; onLogout() }) {
+                Text("Выйти", color = MaterialTheme.colorScheme.error)
+            }
+        },
+        dismissButton = { TextButton(onClick = { confirmLogout = false }) { Text("Отмена") } },
+    )
+
     LazyColumn(
         modifier = modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.surface)
-            .statusBarsPadding(),
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 112.dp),
+            .statusBarsPadding().navigationBarsPadding().wrapContentWidth().widthIn(max = 680.dp),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 24.dp),
         verticalArrangement = Arrangement.spacedBy(20.dp),
     ) {
         item {
             Text(
                 text = "Профиль",
-                style = MaterialTheme.typography.headlineLarge,
+                style = MaterialTheme.typography.headlineLargeEmphasized,
                 color = MaterialTheme.colorScheme.onSurface,
                 modifier = Modifier.padding(horizontal = 4.dp),
             )
@@ -77,43 +102,22 @@ fun ProfileSettingsScreen(
 
         // Hero profile card
         item {
-            Surface(
-                color = MaterialTheme.colorScheme.primaryContainer,
-                shape = RoundedCornerShape(28.dp),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Row(
-                    modifier = Modifier.padding(20.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(16.dp),
-                ) {
+            Surface(color = MaterialTheme.colorScheme.primaryContainer,
+                shape = MaterialTheme.shapes.extraLarge, modifier = Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     ShapeMorphAvatar(
                         displayName = me?.displayName?.ifBlank { me.username } ?: "Nios",
-                        avatarUrl = me?.avatarUrl,
-                        entityKind = NiosEntityKind.DIRECT,
-                        size = 64.dp,
+                        avatarUrl = me?.avatarUrl, entityKind = NiosEntityKind.DIRECT, size = 96.dp,
                     )
-                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text(
-                            text = me?.displayName?.ifBlank { me.username } ?: "Загрузка…",
-                            style = MaterialTheme.typography.headlineSmall,
-                            color = MaterialTheme.colorScheme.onPrimaryContainer,
-                        )
-                        if (!me?.username.isNullOrBlank()) {
-                            Text(
-                                text = "@${me?.username}",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f),
-                            )
-                        }
-                        if (!me?.email.isNullOrBlank()) {
-                            Text(
-                                text = me?.email.orEmpty(),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.72f),
-                            )
-                        }
+                    Spacer(Modifier.height(8.dp))
+                    Text(me?.displayName?.ifBlank { me.username } ?: "Профиль Nios ID",
+                        style = MaterialTheme.typography.headlineSmallEmphasized)
+                    me?.username?.takeIf { it.isNotBlank() }?.let {
+                        Text("@$it", style = MaterialTheme.typography.titleMedium)
                     }
+                    me?.email?.takeIf { it.isNotBlank() }?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
+                    me?.bio?.takeIf { it.isNotBlank() }?.let { Text(it, style = MaterialTheme.typography.bodyLarge) }
                 }
             }
         }
@@ -129,7 +133,7 @@ fun ProfileSettingsScreen(
                     )
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "Цвета обоев (Material You)",
+                            text = "Цвета обоев",
                             style = MaterialTheme.typography.titleMedium,
                             color = MaterialTheme.colorScheme.onSurface,
                         )
@@ -173,12 +177,12 @@ fun ProfileSettingsScreen(
                 GroupedSettingsCard(index = 2, count = 3) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "Чистый чёрный (AMOLED)",
+                            text = "Чёрный фон",
                             style = MaterialTheme.typography.titleMedium,
                             color = MaterialTheme.colorScheme.onSurface,
                         )
                         Text(
-                            text = "Абсолютно чёрный фон в тёмной теме",
+                            text = "Только для тёмной темы",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -202,7 +206,7 @@ fun ProfileSettingsScreen(
                     )
                     Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text(
-                            text = "Ключ устройства (Rust E2EE)",
+                            text = "Отпечаток ключа устройства",
                             style = MaterialTheme.typography.titleMedium,
                             color = MaterialTheme.colorScheme.onSurface,
                         )
@@ -249,6 +253,29 @@ fun ProfileSettingsScreen(
             }
         }
 
+        item {
+            NiosSectionContainer(title = "О приложении") {
+                GroupedSettingsCard(0, 3) {
+                    NiosLogoMark(Modifier.size(48.dp), MaterialTheme.colorScheme.primary)
+                    Column {
+                        Text("NiosMess", style = MaterialTheme.typography.titleMediumEmphasized)
+                        Text(BuildConfig.VERSION_NAME, style = MaterialTheme.typography.bodyMedium)
+                    }
+                }
+                listOf("SH20FK" to R.drawable.developer_sh20fk, "Sanlsan" to R.drawable.developer_sanlsan)
+                    .forEachIndexed { index, (name, image) ->
+                        GroupedSettingsCard(index + 1, 3) {
+                            AsyncImage(image, null, Modifier.size(48.dp).clip(CircleShape))
+                            Column {
+                                Text(name, style = MaterialTheme.typography.titleMedium)
+                                Text("Разработчик", style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
+                    }
+            }
+        }
+
         // Sign out
         item {
             Spacer(Modifier.height(4.dp))
@@ -256,7 +283,7 @@ fun ProfileSettingsScreen(
                 index = 0,
                 count = 1,
                 color = MaterialTheme.colorScheme.errorContainer,
-                onClick = onLogout,
+                onClick = { confirmLogout = true },
             ) {
                 Icon(
                     imageVector = Icons.AutoMirrored.Rounded.Logout,

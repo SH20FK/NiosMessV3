@@ -16,6 +16,7 @@ captures/
 .vscode/
 
 # Secrets / Signing / Firebase
+.env
 google-services.json
 *.jks
 *.keystore

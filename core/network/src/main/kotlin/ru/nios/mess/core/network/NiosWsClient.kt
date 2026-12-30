@@ -4,20 +4,21 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
@@ -47,6 +48,41 @@ import java.util.concurrent.atomic.AtomicReference
 
 class WsActionException(val action: String, override val message: String) : Exception(message)
 
+internal data class WsEventSource(val generation: Long, val owner: Long?)
+
+internal class WsEventQueue(current: () -> WsEventSource) {
+    private val queue = MutableSharedFlow<Pair<WsEventSource, WsPushEvent>>(extraBufferCapacity = 128)
+    // Each collector can lag independently, including across logout and a fresh login.
+    val events: Flow<WsPushEvent> = queue.mapNotNull { (source, event) ->
+        event.takeIf { source == current() && (source.owner != null || it is WsPushEvent.RegionUnavailable) }
+    }
+
+    fun offer(source: WsEventSource, event: WsPushEvent) = queue.tryEmit(source to event)
+}
+
+internal class WsReplies {
+    private val pending = ConcurrentHashMap<String, CompletableDeferred<Result<JsonElement>>>()
+
+    suspend fun request(id: String, action: String, timeoutMs: Long, send: () -> Boolean): Result<JsonElement> {
+        val reply = CompletableDeferred<Result<JsonElement>>()
+        pending[id] = reply
+        try {
+            if (!send()) return Result.failure(WsActionException(action, "Не удалось отправить кадр"))
+            // Only our deadline becomes an RPC failure. Caller cancellation still propagates.
+            return withTimeoutOrNull(timeoutMs) { reply.await() }
+                ?: Result.failure(WsActionException(action, "Сервер не ответил вовремя"))
+        } finally {
+            pending.remove(id, reply)
+        }
+    }
+
+    fun complete(id: String, result: Result<JsonElement>): Boolean = pending.remove(id)?.complete(result) == true
+
+    fun failAll(error: Exception) {
+        for (id in pending.keys) complete(id, Result.failure(error))
+    }
+}
+
 /**
  * Persistent encrypted WebSocket transport for `wss://ni-os.ru/ws`.
  *
@@ -62,11 +98,15 @@ class NiosWsClient(
     private val _connectionState = MutableStateFlow<WsConnectionState>(WsConnectionState.Disconnected)
     val connectionState: StateFlow<WsConnectionState> = _connectionState.asStateFlow()
 
-    private val _events = MutableSharedFlow<WsPushEvent>(extraBufferCapacity = 128)
-    val events: SharedFlow<WsPushEvent> = _events.asSharedFlow()
+    private var generation = 0L
+    @Synchronized private fun eventSource() = WsEventSource(generation, accountId)
+    private val queue = WsEventQueue(::eventSource)
+    val events: Flow<WsPushEvent> = queue.events
 
-    private val pending = ConcurrentHashMap<String, CompletableDeferred<Result<JsonElement>>>()
-    private val connectMutex = Mutex()
+    private val replies = WsReplies()
+    // Serialize all persistent session writes with final logout. Socket callbacks
+    // only take the short-lived monitor and never wait for disk or RPCs.
+    private val sessionWrites = Mutex()
     private val shouldReconnect = AtomicBoolean(false)
 
     @Volatile
@@ -90,43 +130,90 @@ class NiosWsClient(
     private var reconnectAttempt = 0
     private var handshakeDeferred: CompletableDeferred<Unit>? = null
 
-    suspend fun startSession(session: StoredSession) {
-        if (webSocket != null || shouldReconnect.get()) return
-        activeSession = session
-        shouldReconnect.set(true)
-        connectInternal()
+    suspend fun startSession(session: StoredSession) = sessionWrites.withLock {
+        if (_connectionState.value is WsConnectionState.RegionUnavailable) return@withLock
+        if (webSocket != null || shouldReconnect.get()) return@withLock
+        // The activity can have read its snapshot just before logout acquired the mutex.
+        if (session.messengerToken.isNullOrBlank() || vault.loadSession() != session) {
+            _connectionState.value = WsConnectionState.AuthRequired("Войдите снова.")
+            return@withLock
+        }
+        synchronized(this) {
+            activeSession = session
+            shouldReconnect.set(true)
+            connectInternal()
+            Unit
+        }
     }
 
     /** The device grant is transient. Persist only the messenger session returned by /ws. */
     suspend fun signIn(oauthToken: String, onAccountChange: suspend () -> Unit) {
-        disconnect()
-        try {
+        val socket = sessionWrites.withLock {
+            disconnect()
             connectInternal()
-            withTimeout(20_000) { checkNotNull(handshakeDeferred).await() }
-            _connectionState.value = WsConnectionState.Authenticating
+        }
+        try {
+            val handshake = synchronized(this) {
+                check(socket === webSocket)
+                checkNotNull(handshakeDeferred)
+            }
+            withTimeoutOrNull(20_000) { handshake.await() } ?: throw SignInFailure("Сервер не ответил вовремя")
+            synchronized(this) {
+                check(socket === webSocket)
+                _connectionState.value = WsConnectionState.Authenticating
+            }
             val reply = sendRawRequest(
                 "login_nios_id", loginPayload(oauthToken), includeToken = false,
+                socket = socket,
             ).getOrThrow()
             val login = json.decodeFromJsonElement<WsLoginNiosIdResult>(reply)
             require(login.accessToken.isNotBlank() && login.userId > 0)
-            val previous = vault.loadSession()
-            if (previous?.userId != login.userId) onAccountChange()
-            val session = StoredSession(
-                messengerToken = login.accessToken, userId = login.userId,
-                niosId = login.niosId, username = login.username, displayName = login.displayName,
-                identity = previous?.takeIf { it.userId == login.userId }?.identity,
-            )
-            vault.saveSession(session)
-            activeSession = session
-            shouldReconnect.set(true)
-            finishBootstrap()
+            sessionWrites.withLock {
+                check(socket === webSocket)
+                val previous = vault.loadSession()
+                val sameOwner = previous?.userId == login.userId &&
+                    (previous.niosId == null || login.niosId == null || previous.niosId == login.niosId)
+                if (!sameOwner) onAccountChange()
+                val session = StoredSession(
+                    messengerToken = login.accessToken, userId = login.userId,
+                    niosId = login.niosId, username = login.username, displayName = login.displayName,
+                    identity = previous?.takeIf { sameOwner }?.identity,
+                )
+                check(socket === webSocket)
+                vault.saveSession(session)
+                synchronized(this) {
+                    check(socket === webSocket)
+                    activeSession = session
+                    shouldReconnect.set(true)
+                }
+            }
+            finishBootstrap(socket)
         } catch (e: Exception) {
-            if (_connectionState.value !is WsConnectionState.RegionUnavailable) disconnect()
+            synchronized(this) {
+                if (socket === webSocket && _connectionState.value !is WsConnectionState.RegionUnavailable) disconnect()
+            }
             throw e
         }
     }
 
+    suspend fun logout() = withContext(NonCancellable) {
+        sessionWrites.withLock {
+            try {
+                vault.clearSession()
+                webSocket?.let { socket ->
+                    sendRawRequest("logout", JsonObject(emptyMap()), true, socket, timeoutMs = 2_500)
+                }
+            } finally {
+                disconnect()
+                vault.clearSession()
+            }
+            Unit
+        }
+    }
+
+    @Synchronized
     fun disconnect(stopReconnect: Boolean = true) {
+        generation++
         if (stopReconnect) {
             activeSession = null
             shouldReconnect.set(false)
@@ -141,7 +228,7 @@ class NiosWsClient(
         handshakeDeferred?.completeExceptionally(SignInFailure("Соединение закрыто"))
         transportKeyB64 = null
         clientWsPrivateB64 = null
-        failAllPending(WsActionException("connection", "Соединение закрыто"))
+        replies.failAll(WsActionException("connection", "Соединение закрыто"))
         if (stopReconnect) {
             _connectionState.value = WsConnectionState.Disconnected
         }
@@ -151,8 +238,10 @@ class NiosWsClient(
         return activeSession
     }
 
-    private suspend fun connectInternal() = connectMutex.withLock {
-        if (webSocket != null && _connectionState.value == WsConnectionState.Connected) return@withLock
+    @Synchronized
+    private fun connectInternal(): WebSocket {
+        webSocket?.let { return it }
+        generation++
 
         _connectionState.value = if (reconnectAttempt == 0) {
             WsConnectionState.Connecting
@@ -169,19 +258,33 @@ class NiosWsClient(
         webSocket = socket
         if (shouldReconnect.get()) scope.launch {
             delay(20_000)
-            if (socket === webSocket && transportKeyB64 == null) handleDisconnect()
+            synchronized(this@NiosWsClient) {
+                if (socket === webSocket && transportKeyB64 == null) handleDisconnect(socket)
+            }
         }
+        return socket
     }
 
     private inner class Listener : WebSocketListener() {
         override fun onOpen(webSocket: WebSocket, response: Response) {
-            if (webSocket !== this@NiosWsClient.webSocket) return
-            _connectionState.value = WsConnectionState.Handshaking
+            synchronized(this@NiosWsClient) {
+                if (webSocket !== this@NiosWsClient.webSocket) return
+                _connectionState.value = WsConnectionState.Handshaking
+            }
         }
 
         override fun onMessage(webSocket: WebSocket, text: String) {
-            if (webSocket !== this@NiosWsClient.webSocket) return
-            scope.launch { if (webSocket === this@NiosWsClient.webSocket) handleIncoming(text) }
+            // OkHttp already invokes this on its reader thread, in wire order.
+            // Never reorder an edit/delete behind an independently launched decode.
+            val (source, key) = synchronized(this@NiosWsClient) {
+                if (webSocket !== this@NiosWsClient.webSocket) return
+                eventSource() to transportKeyB64
+            }
+            try {
+                handleIncoming(webSocket, source, key, text)
+            } catch (_: IllegalArgumentException) {
+                // Ignore malformed push fields without killing the reader.
+            }
         }
 
         override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
@@ -189,54 +292,57 @@ class NiosWsClient(
         }
 
         override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-            if (webSocket !== this@NiosWsClient.webSocket) return
-            if (code == 4403) {
-                handshakeDeferred?.completeExceptionally(SignInFailure("Регион недоступен"))
-                shouldReconnect.set(false)
-                _connectionState.value = WsConnectionState.RegionUnavailable("https://ni-os.ru/id/appeal")
-                return
-            }
-            handleDisconnect()
+            handleDisconnect(webSocket, regionBlocked = code == 4403)
         }
 
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-            if (webSocket !== this@NiosWsClient.webSocket) return
-            handleDisconnect()
+            handleDisconnect(webSocket)
         }
     }
 
-    private fun handleDisconnect() {
+    @Synchronized
+    private fun handleDisconnect(socket: WebSocket, regionBlocked: Boolean = false) {
+        if (socket !== webSocket) return
+        generation++
+        if (regionBlocked || _connectionState.value is WsConnectionState.RegionUnavailable) {
+            shouldReconnect.set(false)
+            if (_connectionState.value !is WsConnectionState.RegionUnavailable) {
+                _connectionState.value = WsConnectionState.RegionUnavailable("https://ni-os.ru/id/appeal")
+            }
+            handshakeDeferred?.completeExceptionally(SignInFailure("Регион недоступен"))
+        }
         handshakeDeferred?.completeExceptionally(SignInFailure("Не удалось подключиться к NiosMess."))
         heartbeatJob?.cancel()
         heartbeatJob = null
-        val stale = webSocket
         webSocket = null
-        stale?.cancel()
+        socket.cancel()
         transportKeyB64 = null
         clientWsPrivateB64 = null
-        failAllPending(WsActionException("connection", "Соединение потеряно"))
+        replies.failAll(WsActionException("connection", "Соединение потеряно"))
         if (shouldReconnect.get()) {
             scheduleReconnect()
-        } else {
+        } else if (_connectionState.value !is WsConnectionState.RegionUnavailable) {
             _connectionState.value = WsConnectionState.Disconnected
         }
     }
 
     private fun scheduleReconnect() {
         if (reconnectJob?.isActive == true) return
+        val expected = generation
+        reconnectAttempt += 1
+        _connectionState.value = WsConnectionState.Reconnecting(reconnectAttempt)
+        val delayMs = (1000L * (1L shl (reconnectAttempt - 1).coerceAtMost(4))).coerceAtMost(15_000L)
         reconnectJob = scope.launch {
-            reconnectAttempt += 1
-            _connectionState.value = WsConnectionState.Reconnecting(reconnectAttempt)
-            val delayMs = (1000L * (1L shl (reconnectAttempt - 1).coerceAtMost(4))).coerceAtMost(15_000L)
             delay(delayMs)
-            if (shouldReconnect.get()) {
+            synchronized(this@NiosWsClient) {
+                if (expected != generation || !shouldReconnect.get()) return@launch
+                reconnectJob = null
                 connectInternal()
             }
         }
     }
 
-    private suspend fun handleIncoming(rawFrame: String) {
-        val currentKey = transportKeyB64
+    private fun handleIncoming(socket: WebSocket, source: WsEventSource, currentKey: String?, rawFrame: String) {
         val plainText = if (currentKey != null) {
             runCatching { NiosCryptoEngine.decryptFrame(currentKey, rawFrame) }.getOrElse { return }
         } else {
@@ -244,6 +350,12 @@ class NiosWsClient(
         }
 
         val root = runCatching { json.parseToJsonElement(plainText).jsonObject }.getOrNull() ?: return
+        dispatchFrame(socket, source, root)
+    }
+
+    @Synchronized
+    private fun dispatchFrame(socket: WebSocket, source: WsEventSource, root: JsonObject) {
+        if (socket !== webSocket || source != eventSource()) return
         val action = root["action"]?.jsonPrimitive?.contentOrNull.orEmpty()
         val requestId = root["request_id"]?.jsonPrimitive?.contentOrNull
         val error = root["error"]?.jsonPrimitive?.contentOrNull
@@ -260,7 +372,7 @@ class NiosWsClient(
                 requestId = reqId,
             )
             // Handshake request is sent unencrypted per backend spec.
-            webSocket?.send(json.encodeToString(req))
+            socket.send(json.encodeToString(req))
             return
         }
 
@@ -275,44 +387,47 @@ class NiosWsClient(
                         clientWsPrivateB64 = null
                         handshakeDeferred?.complete(Unit)
                         if (shouldReconnect.get()) scope.launch {
-                            val socket = webSocket
-                            runCatching { authenticateAndBootstrap() }.onFailure {
-                                if (socket === webSocket && shouldReconnect.get()) handleDisconnect()
+                            runCatching { authenticateAndBootstrap(socket) }.onFailure {
+                                if (shouldReconnect.get()) handleDisconnect(socket)
                             }
                         }
                     }
                     .onFailure {
-                        handleDisconnect()
+                        handleDisconnect(socket)
                     }
             }
             return
         }
 
-        // 3. Match RPC response by request_id
+        // A region block can itself be the response to an RPC.
+        if (action == "region_unavailable") {
+            dispatchPushEvent(socket, source, action, payload, error)
+            return
+        }
+        if (transportKeyB64 == null && action != "error") return
+        // 3. Late RPC responses must not turn into push events after cancellation.
         if (requestId != null) {
-            pending.remove(requestId)?.let { deferred ->
-                if (!error.isNullOrBlank()) {
-                    deferred.complete(Result.failure(WsActionException(action, error)))
-                } else {
-                    deferred.complete(Result.success(payload))
-                }
-                return
-            }
+            val result: Result<JsonElement> = if (error.isNullOrBlank()) Result.success(payload)
+                else Result.failure(WsActionException(action, error))
+            replies.complete(requestId, result)
+            return
         }
 
         // 4. Push events
-        dispatchPushEvent(action, payload, error)
+        dispatchPushEvent(socket, source, action, payload, error)
     }
 
-    private suspend fun authenticateAndBootstrap() {
-        val socket = webSocket ?: return
-        _connectionState.value = WsConnectionState.Authenticating
-        val session = activeSession ?: return
-        val result = sendRawRequest("me_info", JsonObject(emptyMap()), includeToken = true)
+    private suspend fun authenticateAndBootstrap(socket: WebSocket) {
+        val session = synchronized(this) {
+            if (socket !== webSocket || !shouldReconnect.get()) return
+            _connectionState.value = WsConnectionState.Authenticating
+            activeSession ?: return
+        }
+        val result = sendRawRequest("me_info", JsonObject(emptyMap()), includeToken = true, socket = socket)
         if (socket !== webSocket) return
         when {
-            isSessionExpiredError(result.exceptionOrNull()?.message) -> expireSession()
-            result.isFailure -> handleDisconnect()
+            isSessionExpiredError(result.exceptionOrNull()?.message) -> expireSession(socket)
+            result.isFailure -> handleDisconnect(socket)
             else -> {
                 val me = result.getOrNull() as? JsonObject
                 val accountId = me?.get("id")?.jsonPrimitive?.longOrNull ?: session.userId
@@ -322,45 +437,60 @@ class NiosWsClient(
                     username = me?.get("username")?.jsonPrimitive?.contentOrNull ?: session.username,
                     displayName = me?.get("display_name")?.jsonPrimitive?.contentOrNull ?: session.displayName,
                 )
-                activeSession = updated
-                vault.saveSession(updated)
-                finishBootstrap()
+                sessionWrites.withLock {
+                    if (socket !== webSocket || activeSession !== session) return
+                    vault.saveSession(updated)
+                    if (socket !== webSocket || !sessionRef.compareAndSet(session, updated)) return
+                }
+                finishBootstrap(socket)
             }
         }
     }
 
-    private suspend fun finishBootstrap() {
-        val socket = webSocket ?: throw SignInFailure("Соединение прервано.")
-        withContext(Dispatchers.IO) { ensureDeviceKeysAndE2ee() }
-        if (socket !== webSocket || !shouldReconnect.get()) throw SignInFailure("Соединение прервано.")
-        reconnectAttempt = 0
-        _connectionState.value = WsConnectionState.Connected
-        startHeartbeat()
+    private suspend fun finishBootstrap(socket: WebSocket) {
+        withContext(Dispatchers.IO) { ensureDeviceKeysAndE2ee(socket) }
+        synchronized(this) {
+            if (socket !== webSocket || !shouldReconnect.get()) throw SignInFailure("Соединение прервано.")
+            reconnectAttempt = 0
+            _connectionState.value = WsConnectionState.Connected
+            startHeartbeat(socket)
+        }
     }
 
-    private suspend fun expireSession() {
-        val expired = activeSession ?: return
-        disconnect()
-        vault.saveSession(expired.copy(messengerToken = null))
-        _connectionState.value = WsConnectionState.AuthRequired("Сессия истекла. Войдите снова.")
+    private suspend fun expireSession(socket: WebSocket) = sessionWrites.withLock {
+        val expired = synchronized(this) {
+            if (socket !== webSocket || !shouldReconnect.get()) return@withLock
+            val session = activeSession ?: return@withLock
+            disconnect()
+            session
+        }
+        withContext(NonCancellable) {
+            try {
+                vault.saveSession(expired.copy(messengerToken = null))
+            } finally {
+                _connectionState.value = WsConnectionState.AuthRequired("Сессия истекла. Войдите снова.")
+            }
+        }
     }
 
     /** A local session may be unlocked later by the owner from a previously enrolled phone. */
-    suspend fun installIdentity(expected: StoredSession, identity: StoredIdentityKeys) {
+    suspend fun installIdentity(expected: StoredSession, identity: StoredIdentityKeys) = sessionWrites.withLock {
         check(expected === activeSession)
         val updated = vault.updateIdentity(expected, identity)
         check(sessionRef.compareAndSet(expected, updated))
     }
 
-    private suspend fun ensureDeviceKeysAndE2ee() {
+    private suspend fun ensureDeviceKeysAndE2ee(socket: WebSocket) {
+        if (socket !== webSocket) return
         val session = activeSession ?: return
         val userId = session.userId ?: return
         val status = sendRawRequest(
             action = "ordinary_e2ee",
             payload = buildJsonObject { put("op", "status") },
             includeToken = true,
+            socket = socket,
         ).mapCatching { it.ordinaryStatus(userId) }.getOrNull() ?: return
-        if (session !== activeSession) return
+        if (socket !== webSocket || session !== activeSession) return
 
         // This is an account key. Publishing it as a per-device secret-chat key would
         // incorrectly identify every restored device as the original secret-chat session.
@@ -391,21 +521,22 @@ class NiosWsClient(
                 put("signature", identity.registerSignatureB64)
             },
             includeToken = true,
+            socket = socket,
         ).mapCatching { response ->
             json.decodeFromJsonElement<OrdinaryE2eeIdentityDto>(response.jsonObject.getValue("identity"))
                 .publicIdentity()
         }.getOrNull() ?: return
-        if (registered.userId == userId && registered.matches(identity)) {
+        if (socket === webSocket && registered.userId == userId && registered.matches(identity)) {
             installIdentity(pending, identity.copy(registeredOnServer = true))
         }
     }
 
-    private fun startHeartbeat() {
+    private fun startHeartbeat(socket: WebSocket) {
         heartbeatJob?.cancel()
         heartbeatJob = scope.launch {
-            while (isActive && webSocket != null) {
+            while (isActive && webSocket === socket) {
                 delay(35_000L)
-                sendRawRequest("ping", JsonObject(emptyMap()), includeToken = true)
+                sendRawRequest("ping", JsonObject(emptyMap()), includeToken = true, socket = socket)
             }
         }
     }
@@ -415,11 +546,11 @@ class NiosWsClient(
         payload: JsonObject = JsonObject(emptyMap()),
         timeoutMs: Long = 15_000L,
     ): Result<JsonElement> {
-        val current = webSocket
-        val first = sendRawRequest(action, payload, includeToken = true, timeoutMs = timeoutMs)
+        val current = webSocket ?: return Result.failure(WsActionException(action, "Нет соединения"))
+        val first = sendRawRequest(action, payload, includeToken = true, socket = current, timeoutMs = timeoutMs)
         if (current !== webSocket) return Result.failure(WsActionException(action, "Соединение изменилось"))
         if (first.isFailure && action != "kick_session" && isSessionExpiredError(first.exceptionOrNull()?.message)) {
-            expireSession()
+            expireSession(current)
         }
         return first
     }
@@ -428,100 +559,93 @@ class NiosWsClient(
         action: String,
         payload: JsonObject,
         includeToken: Boolean,
+        socket: WebSocket,
         timeoutMs: Long = 15_000L,
     ): Result<JsonElement> {
-        val socket = webSocket ?: return Result.failure(WsActionException(action, "Нет соединения"))
-        val key = transportKeyB64 ?: return Result.failure(WsActionException(action, "Рукопожатие не завершено"))
+        val (key, token) = synchronized(this) {
+            if (socket !== webSocket) return Result.failure(WsActionException(action, "Соединение изменилось"))
+            val key = transportKeyB64 ?: return Result.failure(WsActionException(action, "Рукопожатие не завершено"))
+            key to activeSession?.messengerToken
+        }
         val reqId = UUID.randomUUID().toString()
-        val deferred = CompletableDeferred<Result<JsonElement>>()
-        pending[reqId] = deferred
 
         val envelope = WsRequestEnvelope(
             action = action,
             payload = payload,
             requestId = reqId,
-            token = if (includeToken) activeSession?.messengerToken else null,
+            token = if (includeToken) token else null,
             messageId = UUID.randomUUID().toString(),
         )
 
         val encrypted = runCatching {
             NiosCryptoEngine.encryptFrame(key, json.encodeToString(envelope))
         }.getOrElse {
-            pending.remove(reqId)
             return Result.failure(it)
         }
 
-        if (!socket.send(encrypted)) {
-            pending.remove(reqId)
-            return Result.failure(WsActionException(action, "Не удалось отправить кадр"))
-        }
-
-        return try {
-            withTimeout(timeoutMs) { deferred.await() }
-        } catch (e: Exception) {
-            pending.remove(reqId)
-            Result.failure(e)
+        return replies.request(reqId, action, timeoutMs) {
+            synchronized(this) {
+                socket === webSocket && socket.send(encrypted)
+            }
         }
     }
 
-    private fun dispatchPushEvent(action: String, payload: JsonElement, error: String?) {
+    private fun dispatchPushEvent(
+        socket: WebSocket, source: WsEventSource, action: String, payload: JsonElement, error: String?,
+    ) {
+        if (socket !== webSocket || source != eventSource()) return
+        fun publish(event: WsPushEvent) {
+            if (!queue.offer(source, event)) handleDisconnect(socket)
+        }
         val obj = payload as? JsonObject
         when (action) {
             "new_message" -> if (obj != null) {
                 runCatching { json.decodeFromJsonElement<WsMessageDto>(obj) }
-                    .onSuccess { _events.tryEmit(WsPushEvent.NewMessage(it)) }
+                    .onSuccess { publish(WsPushEvent.NewMessage(it)) }
             }
             // Backend quirk #4: chat_handler emits message_edited, call_handler emits edit_message
             "message_edited", "edit_message" -> if (obj != null) {
                 runCatching { json.decodeFromJsonElement<WsMessageDto>(obj) }
-                    .onSuccess { _events.tryEmit(WsPushEvent.MessageEdited(it)) }
+                    .onSuccess { publish(WsPushEvent.MessageEdited(it)) }
             }
             "message_deleted" -> {
                 val chatId = obj?.get("chat_id")?.jsonPrimitive?.longOrNull ?: return
                 val msgId = obj["message_id"]?.jsonPrimitive?.longOrNull
                     ?: obj["id"]?.jsonPrimitive?.longOrNull ?: return
-                _events.tryEmit(WsPushEvent.MessageDeleted(chatId, msgId))
+                publish(WsPushEvent.MessageDeleted(chatId, msgId))
             }
             "message_reaction" -> {
                 val chatId = obj?.get("chat_id")?.jsonPrimitive?.longOrNull ?: return
                 val msgId = obj["message_id"]?.jsonPrimitive?.longOrNull ?: return
                 val update = ReactionUpdate.parse(obj) ?: return
-                _events.tryEmit(WsPushEvent.MessageReaction(chatId, msgId, update))
+                publish(WsPushEvent.MessageReaction(chatId, msgId, update))
             }
             "chat_read" -> {
                 val chatId = obj?.get("chat_id")?.jsonPrimitive?.longOrNull ?: return
-                _events.tryEmit(WsPushEvent.ChatRead(chatId, obj["user_id"]?.jsonPrimitive?.longOrNull))
+                publish(WsPushEvent.ChatRead(chatId, obj["user_id"]?.jsonPrimitive?.longOrNull))
             }
-            "chat_updated" -> _events.tryEmit(WsPushEvent.ChatUpdated(obj?.get("chat_id")?.jsonPrimitive?.longOrNull))
-            "chat_state_changed" -> _events.tryEmit(WsPushEvent.ChatStateChanged)
+            "chat_updated" -> publish(WsPushEvent.ChatUpdated(obj?.get("chat_id")?.jsonPrimitive?.longOrNull))
+            "chat_state_changed" -> publish(WsPushEvent.ChatStateChanged)
             "who_writing" -> {
                 val chatId = obj?.get("chat_id")?.jsonPrimitive?.longOrNull ?: return
                 val userId = obj["user_id"]?.jsonPrimitive?.longOrNull ?: return
-                _events.tryEmit(WsPushEvent.Typing(chatId, userId))
+                publish(WsPushEvent.Typing(chatId, userId))
             }
             "user_status" -> {
                 val userId = obj?.get("user_id")?.jsonPrimitive?.longOrNull ?: return
                 val online = obj["is_online"]?.jsonPrimitive?.booleanOrNull ?: false
-                _events.tryEmit(WsPushEvent.UserStatus(userId, online))
+                publish(WsPushEvent.UserStatus(userId, online))
             }
             "region_unavailable" -> {
                 val appeal = obj?.get("appeal_url")?.jsonPrimitive?.contentOrNull ?: "https://ni-os.ru/id/appeal"
                 shouldReconnect.set(false)
                 _connectionState.value = WsConnectionState.RegionUnavailable(appeal)
-                _events.tryEmit(WsPushEvent.RegionUnavailable(appeal))
+                handleDisconnect(socket, regionBlocked = true)
+                queue.offer(eventSource(), WsPushEvent.RegionUnavailable(appeal))
             }
             "error" -> if (isSessionExpiredError(error)) {
-                scope.launch { expireSession() }
+                scope.launch { expireSession(socket) }
             }
-        }
-    }
-
-    private fun failAllPending(err: Exception) {
-        val iterator = pending.entries.iterator()
-        while (iterator.hasNext()) {
-            val entry = iterator.next()
-            entry.value.complete(Result.failure(err))
-            iterator.remove()
         }
     }
 

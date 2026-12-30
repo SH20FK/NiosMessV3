@@ -1,7 +1,6 @@
 package ru.nios.mess.di
 
 import android.content.Context
-import androidx.room.Room
 import dagger.Module
 import dagger.Provides
 import dagger.hilt.InstallIn
@@ -54,9 +53,7 @@ object AppModule {
     @Provides
     @Singleton
     fun provideDatabase(@ApplicationContext context: Context): NiosDatabase =
-        Room.databaseBuilder(context, NiosDatabase::class.java, "niosmess_v3.db")
-            .addMigrations(NiosDatabase.indexMessages)
-            .build()
+        NiosDatabase.open(context)
 
     @Provides
     @Singleton
@@ -73,9 +70,11 @@ object AppModule {
         wsClient: NiosWsClient,
         database: NiosDatabase,
         vault: AndroidKeyStoreVault,
+        httpClient: OkHttpClient,
     ): MessengerRepository = MessengerRepository(
         wsClient = wsClient,
         database = database,
+        media = ru.nios.mess.core.data.MediaTransport(httpClient, wsClient),
         vault = vault,
     )
 }

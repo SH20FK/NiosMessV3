@@ -42,8 +42,16 @@ fun SearchScreen(
     val focus = remember { FocusRequester() }
     val term = ru.nios.mess.ui.chats.searchTerm(query)
     val recent = remember(chats, term) {
-        chats.filter { !it.isSaved && !it.isArchived && it.name.contains(term, ignoreCase = true) }
-            .sortedByDescending { it.lastMessageTimestamp }.take(8)
+        chats.filter { chat ->
+            if (term.isEmpty()) !chat.isSaved && !chat.isArchived
+            else chat.name.contains(term, ignoreCase = true) || chat.username?.contains(term, ignoreCase = true) == true
+        }.sortedByDescending { it.lastMessageTimestamp }.take(if (term.isEmpty()) 8 else 100)
+    }
+    val combined = remember(recent, results) {
+        val known = recent.mapTo(mutableSetOf()) { it.id }
+        val partners = recent.mapNotNullTo(mutableSetOf()) { it.partnerUserId }
+        results.copy(chats = results.chats.filterNot { it.id in known }.distinctBy { it.id },
+            users = results.users.filterNot { it.id in partners }.distinctBy { it.id })
     }
     val byId = remember(chats) { chats.associateBy { it.id } }
     LaunchedEffect(Unit) { focus.requestFocus() }
@@ -65,6 +73,11 @@ fun SearchScreen(
             if (term.isEmpty()) item(key = "saved") {
                 SearchRow("Избранное", "Сообщения для себя", null, NiosEntityKind.SAVED, onSaved)
             }
+            if (recent.isNotEmpty()) item { Heading(if (term.isBlank()) "Недавние" else "На устройстве") }
+            items(recent, key = { "local${it.id}" }, contentType = { "row" }) {
+                val label = if (it.isArchived) "В архиве · " else ""
+                SearchRow(it.name, label + it.lastMessagePreview, it.avatarUrl, it.kind) { onOpen(it.id, null) }
+            }
             if (term.length < 2 || failed || isSearching) {
                 if (term.length == 1) item { Heading("Введите ещё один символ") }
                 if (isSearching) item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
@@ -72,19 +85,15 @@ fun SearchScreen(
                     Text("Поиск недоступен", Modifier.padding(top = 12.dp))
                     TextButton({ onQueryChange(query) }) { Text("Повторить") }
                 }
-                if (recent.isNotEmpty()) item { Heading(if (term.isBlank()) "Недавние" else "На устройстве") }
-                items(recent, key = { "local${it.id}" }, contentType = { "row" }) {
-                    SearchRow(it.name, it.lastMessagePreview, it.avatarUrl, it.kind) { onOpen(it.id, null) }
-                }
             } else {
-                if (results.users.isNotEmpty()) item { Heading("Люди") }
-                items(results.users, key = { "user${it.id}" }, contentType = { "row" }) {
+                if (combined.users.isNotEmpty()) item { Heading("Люди") }
+                items(combined.users, key = { "user${it.id}" }, contentType = { "row" }) {
                     SearchRow(it.name, "@${it.username}", it.avatarUrl, NiosEntityKind.DIRECT) {
                         it.username?.let(onUserClick)
                     }
                 }
-                if (results.chats.isNotEmpty()) item { Heading("Чаты") }
-                items(results.chats, key = { "chat${it.id}" }, contentType = { "row" }) {
+                if (combined.chats.isNotEmpty()) item { Heading("Чаты") }
+                items(combined.chats, key = { "chat${it.id}" }, contentType = { "row" }) {
                     SearchRow(it.name, it.username?.let { name -> "@$name" }.orEmpty(), it.avatarUrl,
                         if (it.chatType == "channel") NiosEntityKind.CHANNEL else NiosEntityKind.GROUP) { onOpen(it.id, null) }
                 }
@@ -94,7 +103,7 @@ fun SearchScreen(
                     SearchRow(chat?.name ?: it.title.ifBlank { "Сообщение" }, it.text, chat?.avatarUrl,
                         chat?.kind ?: NiosEntityKind.DIRECT) { onOpen(it.chatId, it.id) }
                 }
-                if (results == SearchResults()) item {
+                if (recent.isEmpty() && results == SearchResults()) item {
                     Text("Ничего не найдено", Modifier.padding(vertical = 18.dp), style = type.titleLarge)
                 }
                 item {

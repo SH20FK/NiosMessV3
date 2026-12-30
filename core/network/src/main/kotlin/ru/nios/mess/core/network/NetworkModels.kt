@@ -23,6 +23,8 @@ data class WsUserSummaryDto(
     @SerialName("is_online") val isOnline: Boolean = false,
     @SerialName("is_bot") val isBot: Boolean = false,
     val email: String? = null,
+    @SerialName("is_pending_deletion") val pendingDeletion: Boolean = false,
+    @SerialName("deletion_scheduled_at") val deletionAt: String? = null,
     @SerialName("two_fa_enabled") val twoFaEnabled: Boolean = false,
     @SerialName("public_key") val publicKey: String? = null,
 )
@@ -46,6 +48,8 @@ data class WsMessageDto(
     val reactions: Map<String, Int> = emptyMap(),
     @SerialName("is_deleted") val isDeleted: Boolean = false,
     @SerialName("sent_at") val sentAt: String? = null,
+    @SerialName("expires_at") val expiresAt: String? = null,
+    val sticker: JsonElement? = null,
     @SerialName("edited_at") val editedAt: String? = null,
 )
 
@@ -59,6 +63,7 @@ data class WsChatDto(
     @SerialName("avatar_url") val avatarUrl: String? = null,
     @SerialName("last_message") val lastMessage: WsMessageDto? = null,
     @SerialName("unread_count") val unreadCount: Int = 0,
+    @SerialName("marked_unread") val markedUnread: Boolean = false,
     @SerialName("members_count") val membersCount: Int = 0,
     @SerialName("is_secret") val isSecret: Boolean = false,
     @SerialName("is_pinned") val isPinned: Boolean = false,

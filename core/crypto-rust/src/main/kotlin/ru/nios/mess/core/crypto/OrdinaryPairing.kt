@@ -65,6 +65,7 @@ class OrdinaryPairing(private val owner: Long) : AutoCloseable {
     companion object {
         fun approve(userId: Long, keys: StoredIdentityKeys, code: String): PairingApproval {
             require(keys.registeredOnServer && code.length <= 2048)
+            require(keys.ownerId == null || keys.ownerId == userId)
             val text = code.trim()
             require(text.startsWith(prefix))
             val offer = Base64.getUrlDecoder().decode(text.removePrefix(prefix)).useSecret { it.parseObject() }
@@ -75,6 +76,8 @@ class OrdinaryPairing(private val owner: Long) : AutoCloseable {
             val packet = OrdinaryWire.secret().useSecret { ephemeral ->
                 val cipher = offer.string("secret").bytes().useSecret { salt ->
                     OrdinaryWire.wrap(ephemeral, target, aad, salt).useSecret { key ->
+                        // Manual Flutter pairing only transfers the current identity and recovery code.
+                        // Historical keys belong to the separate auto-enrollment protocol.
                         buildJsonObject {
                             put("keys", keys.secretFields(userId))
                             put("recovery", OrdinaryBackup.code(keys))

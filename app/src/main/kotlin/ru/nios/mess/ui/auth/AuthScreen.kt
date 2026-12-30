@@ -38,6 +38,28 @@ import ru.nios.mess.core.designsystem.rememberReducedMotion
 fun AuthScreen(viewModel: AuthViewModel, sessionError: String?) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val activity = LocalActivity.current as? MainActivity
+    var legal by rememberSaveable { mutableStateOf(false) }
+    if (legal) {
+        val uri = androidx.compose.ui.platform.LocalUriHandler.current
+        var failed by remember { mutableStateOf(false) }
+        AlertDialog(onDismissRequest = { legal = false },
+            title = { Text("Документы NiosMess") },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    for ((slug, label) in listOf(
+                        "privacy" to "Политика конфиденциальности",
+                        "terms" to "Условия использования",
+                        "consent" to "Согласие на обработку данных",
+                    )) {
+                        TextButton(onClick = {
+                            failed = runCatching { uri.openUri("https://ni-os.ru/legal/$slug") }.isFailure
+                        }) { Text(label) }
+                    }
+                    if (failed) Text("Не удалось открыть браузер", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            confirmButton = { TextButton({ legal = false }) { Text("Закрыть") } })
+    }
     val confirmation = state as? AuthState.Confirm
     var remote by rememberSaveable { mutableStateOf(false) }
     var opened by rememberSaveable { mutableStateOf(false) }
@@ -139,6 +161,7 @@ fun AuthScreen(viewModel: AuthViewModel, sessionError: String?) {
                                 }
                             }
                         }
+                        if (!cancellable) TextButton({ legal = true }) { Text("Условия и конфиденциальность") }
                         if (cancellable) TextButton(onClick = { remote = false; viewModel.cancel() }) { Text("Отмена") }
                     }
                 }

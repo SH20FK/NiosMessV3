@@ -33,9 +33,12 @@ internal val ChatEntity.kind get() = when {
     else -> NiosEntityKind.DIRECT
 }
 
+enum class ChatBulkAction { PIN, MUTE, ARCHIVE, UNREAD }
+
 @Composable
 fun ChatListScreen(
     chats: List<ChatEntity>,
+    owner: Long?,
     connectionState: WsConnectionState,
     selectedFilter: ChatFilter,
     selectedChatId: Long?,
@@ -43,6 +46,7 @@ fun ChatListScreen(
     error: String?,
     onSelectFilter: (ChatFilter) -> Unit,
     onChatClick: (Long) -> Unit,
+    onBulk: (List<ChatEntity>, ChatBulkAction, Boolean) -> Unit,
     onTogglePin: (ChatEntity) -> Unit,
     onToggleArchive: (ChatEntity) -> Unit,
     onRefresh: () -> Unit,
@@ -57,23 +61,25 @@ fun ChatListScreen(
     val motion = MaterialTheme.motionScheme
     val reduced = rememberReducedMotion()
     val haptic = rememberNiosHaptics()
-    val filtered = remember(chats, selectedFilter) {
+    var folderIds by remember(owner) { mutableStateOf<Set<Long>?>(null) }
+    val filtered = remember(chats, selectedFilter, folderIds) {
         chats.filter { chat ->
+            if (selectedFilter != ChatFilter.ARCHIVE && folderIds?.contains(chat.id) == false) return@filter false
             when (selectedFilter) {
                 ChatFilter.ARCHIVE -> chat.isArchived
                 ChatFilter.ALL -> !chat.isArchived
-                ChatFilter.UNREAD -> !chat.isArchived && chat.unreadCount > 0
+                ChatFilter.UNREAD -> !chat.isArchived && (chat.unreadCount > 0 || chat.markedUnread)
                 ChatFilter.DIRECT -> !chat.isArchived && chat.chatType == "direct"
                 ChatFilter.GROUPS -> !chat.isArchived && chat.chatType in listOf("group","channel")
             }
         }
     }
     val archived = remember(chats) { chats.count { it.isArchived } }
-    val unread = remember(chats) { chats.count { !it.isArchived && it.unreadCount > 0 } }
+    val unread = remember(chats) { chats.count { !it.isArchived && (it.unreadCount > 0 || it.markedUnread) } }
     val offline = connectionState is WsConnectionState.Disconnected || connectionState is WsConnectionState.Reconnecting
     var menu by remember { mutableStateOf(false) }
-    var selecting by remember(selectedFilter) { mutableStateOf(false) }
-    var ids by remember(selectedFilter) { mutableStateOf(emptySet<Long>()) }
+    var selecting by remember(selectedFilter, folderIds) { mutableStateOf(false) }
+    var ids by remember(selectedFilter, folderIds) { mutableStateOf(emptySet<Long>()) }
     val chosen = remember(filtered, ids) { filtered.filter { it.id in ids && !it.isSaved } }
     fun clear() { selecting = false; ids = emptySet() }
     fun toggle(chat: ChatEntity) {
@@ -88,11 +94,11 @@ fun ChatListScreen(
             .heightIn(min = 60.dp), verticalAlignment = Alignment.CenterVertically) {
             if (selecting) {
                 IconButton({ clear() }) { Icon(Icons.Rounded.Close, "Снять выделение") }
-                Text(if (chosen.isEmpty()) "Выберите чаты" else "Выбрано · ${chosen.size}",
-                    Modifier.weight(1f), style = type.titleMedium)
+                Text(if (chosen.isEmpty()) "Выберите чаты" else "${chosen.size}",
+                    Modifier.weight(1f), style = type.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 val unpin = chosen.all { it.isPinned }
                 IconButton({
-                    chosen.filter { it.isPinned == unpin }.forEach(onTogglePin)
+                    onBulk(chosen, ChatBulkAction.PIN, !unpin)
                     clear()
                 }, enabled = chosen.isNotEmpty()) {
                     Icon(Icons.Rounded.PushPin, if (unpin) "Открепить" else "Закрепить",
@@ -100,13 +106,18 @@ fun ChatListScreen(
                 }
                 val unmute = chosen.all { it.notificationsMuted }
                 IconButton({
-                    chosen.filter { it.notificationsMuted == unmute }.forEach(onToggleMute)
+                    onBulk(chosen, ChatBulkAction.MUTE, !unmute)
                     clear()
                 }, enabled = chosen.isNotEmpty()) {
                     Icon(if (unmute) Icons.Rounded.Notifications else Icons.Rounded.NotificationsOff,
                         if (unmute) "Включить уведомления" else "Выключить уведомления")
                 }
-                IconButton({ chosen.forEach(onToggleArchive); clear() }, enabled = chosen.isNotEmpty()) {
+                val mark = chosen.any { !it.markedUnread && it.unreadCount == 0 }
+                IconButton({ onBulk(chosen, ChatBulkAction.UNREAD, mark); clear() }, enabled = chosen.isNotEmpty()) {
+                    Icon(if (mark) Icons.Rounded.MarkChatUnread else Icons.Rounded.DoneAll,
+                        if (mark) "Отметить непрочитанными" else "Снять отметку")
+                }
+                IconButton({ onBulk(chosen, ChatBulkAction.ARCHIVE, selectedFilter != ChatFilter.ARCHIVE); clear() }, enabled = chosen.isNotEmpty()) {
                     if (selectedFilter == ChatFilter.ARCHIVE) Icon(Icons.Rounded.Unarchive, "Вернуть")
                     else Icon(Icons.Rounded.Archive, "В архив")
                 }
@@ -122,6 +133,7 @@ fun ChatListScreen(
                     if (status != null) Text(status, style = type.bodySmall,
                         color = if (offline) colors.error else colors.onSurfaceVariant)
                 }
+                if (owner != null && selectedFilter != ChatFilter.ARCHIVE) ru.nios.mess.ui.folders.AddFolderButton(owner)
                 IconButton(onSearch) { Icon(Icons.Rounded.Search, "Поиск") }
                 Box {
                     IconButton({ menu = true }) { Icon(Icons.Rounded.MoreVert, "Действия") }
@@ -175,6 +187,9 @@ fun ChatListScreen(
                 }
             }
         }
+        if (owner != null && selectedFilter != ChatFilter.ARCHIVE) {
+            ru.nios.mess.ui.folders.FolderBar(chats, owner) { folderIds = it }
+        }
         if (filtered.isEmpty() && !(selectedFilter == ChatFilter.ALL && archived > 0)) {
             Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()).padding(24.dp),
                 horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
@@ -184,6 +199,7 @@ fun ChatListScreen(
                     Spacer(Modifier.height(16.dp))
                     Text(when {
                         chats.isEmpty() && (offline || error != null) -> "Не удалось загрузить чаты"
+                        folderIds != null -> "В папке нет подходящих чатов"
                         selectedFilter == ChatFilter.UNREAD -> "Всё прочитано"
                         selectedFilter == ChatFilter.ARCHIVE -> "Архив пуст"
                         selectedFilter == ChatFilter.GROUPS -> "Пока нет групп"
@@ -264,6 +280,8 @@ private fun ChatRow(chat: ChatEntity, picked: Boolean, active: Boolean, draft: S
                 color = if (chat.notificationsMuted) colors.surfaceContainerHighest else colors.primary) {
                 DigitRoll(if (chat.unreadCount > 99) "99+" else chat.unreadCount.toString(),
                     type.labelMedium, Modifier.padding(8.dp, 3.dp), contentDescription = "Непрочитанных: ${chat.unreadCount}")
+            } else if (chat.markedUnread) {
+                Icon(Icons.Rounded.Circle, "Отмечено непрочитанным", Modifier.size(12.dp), tint = colors.primary)
             } else if (!large) Spacer(Modifier.height(22.dp))
         }
     }

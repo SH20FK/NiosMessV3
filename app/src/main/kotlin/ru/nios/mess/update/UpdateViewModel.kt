@@ -12,6 +12,9 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
@@ -28,8 +31,11 @@ internal data class UpdateState(
     val ready: Boolean = false,
     val dialog: Boolean = false,
     val note: String? = null,
+    val cancelling: Boolean = false,
+    val installing: Boolean = false,
+    val retry: Boolean = false,
 ) {
-    val busy get() = checking || progress != null
+    val busy get() = checking || progress != null || installing
 }
 
 private class DifferentSigner : Exception()
@@ -41,18 +47,21 @@ internal class UpdateViewModel(private val app: Application) : AndroidViewModel(
     private val apk get() = File(directory, "NiosMess.apk")
     private val ui = MutableStateFlow(UpdateState())
     val state = ui.asStateFlow()
+    private var downloadJob: Job? = null
+    private var manualCheck = false
 
     fun check(manual: Boolean = false) {
-        if (ui.value.busy) return
-        if (manual && ui.value.release != null) {
-            ui.update { it.copy(dialog = true) }
+        val current = ui.value
+        if (current.busy) {
+            if (manual && current.checking) manualCheck = true
+            if (manual && current.release != null) ui.update { it.copy(dialog = true) }
             return
         }
         val now = System.currentTimeMillis()
-        if (!manual && now - prefs.getLong("checked", 0) in 0 until 6 * 3600_000L &&
-            prefs.getInt("available", 0) <= BuildConfig.VERSION_CODE) return
-        if (!manual && ui.value.release != null) return
-        ui.value = UpdateState(checking = true)
+        if (!shouldCheck(manual, now - prefs.getLong("checked", 0), current.release != null,
+                prefs.getInt("available", 0), BuildConfig.VERSION_CODE)) return
+        manualCheck = manual
+        ui.value = current.copy(checking = true, note = null)
         viewModelScope.launch {
             try {
                 val release = withContext(Dispatchers.IO) { github.latest(BuildConfig.VERSION_CODE) }
@@ -63,52 +72,75 @@ internal class UpdateViewModel(private val app: Application) : AndroidViewModel(
                     return@launch
                 }
                 val ready = withContext(Dispatchers.IO) {
-                    apk.exists() && runCatching { verify(apk, release) }.isSuccess
+                    apk.exists() && try {
+                        verify(apk, release)
+                        true
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        false
+                    }
                 }
-                val show = manual || prefs.getInt("later", 0) != release.code
-                ui.value = UpdateState(release, ready = ready, dialog = show)
-                val unmetered = !app.getSystemService(ConnectivityManager::class.java).isActiveNetworkMetered
-                if (show && !manual && !ready && !BuildConfig.DEBUG && unmetered) download()
+                val cancelled = prefs.getInt("cancelled", 0) == release.code
+                val show = manualCheck || ui.value.dialog ||
+                    (!cancelled && prefs.getInt("later", 0) != release.code)
+                ui.value = UpdateState(release, ready = ready, dialog = show, retry = cancelled && !ready)
+                if (show && !manualCheck && !cancelled && !ready && !BuildConfig.DEBUG &&
+                    app.getSystemService(ConnectivityManager::class.java)?.isActiveNetworkMetered == false) download()
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
-                ui.value = UpdateState(note = "Не удалось проверить. Повторить")
+                ui.update { it.copy(checking = false, dialog = it.dialog || manualCheck && it.release != null,
+                    note = if (it.release == null) "Не удалось проверить. Повторить"
+                        else "Проверка не удалась. Показана последняя известная версия.") }
             }
         }
     }
 
     fun dismiss() {
+        manualCheck = false
         ui.value.release?.let { prefs.edit().putInt("later", it.code).apply() }
         ui.update { it.copy(dialog = false) }
     }
 
+    fun cancelDownload() {
+        val release = ui.value.release ?: return
+        if (ui.value.progress == null || ui.value.cancelling) return
+        prefs.edit().putInt("cancelled", release.code).apply()
+        ui.update { it.copy(cancelling = true) }
+        downloadJob?.cancel()
+    }
+
     fun download() {
         val release = ui.value.release ?: return
-        if (ui.value.busy) return
-        ui.update { it.copy(progress = 0, note = null, ready = false) }
-        viewModelScope.launch {
+        if (ui.value.busy || ui.value.ready || BuildConfig.DEBUG) return
+        prefs.edit().remove("cancelled").apply()
+        ui.update { it.copy(progress = 0, note = null, retry = false) }
+        downloadJob = viewModelScope.launch {
             try {
-                withContext(Dispatchers.IO) {
-                    require(directory.isDirectory || directory.mkdirs())
-                    val partial = File(directory, "download.apk")
-                    try {
-                        github.download(release, partial) { percent -> ui.update { it.copy(progress = percent) } }
-                        verify(partial, release)
-                        require(partial.renameTo(apk))
-                    } finally {
-                        partial.delete()
+                receiveApk(apk) { partial ->
+                    github.download(release, partial) { percent ->
+                        ui.update { if (isActive && !it.cancelling) it.copy(progress = percent) else it }
                     }
+                    ensureActive()
+                    verify(partial, release)
                 }
                 ui.update { it.copy(progress = null, ready = true) }
-            } catch (e: CancellationException) {
-                throw e
             } catch (e: Exception) {
+                if (e is CancellationException || !isActive) {
+                    ui.update { it.copy(progress = null, cancelling = false, ready = false,
+                        retry = true, note = "Загрузка отменена.") }
+                    ensureActive()
+                    throw e
+                }
                 val note = when (e) {
                     is DifferentSigner -> "Подпись этой установки отличается от релизной. Обновить поверх неё нельзя."
                     is IOException -> "Загрузка прервалась. Проверьте сеть и свободное место."
                     else -> "Не удалось проверить APK. Установка заблокирована."
                 }
-                ui.update { it.copy(progress = null, note = note) }
+                ui.update { it.copy(progress = null, note = note, retry = true) }
+            } finally {
+                downloadJob = null
             }
         }
     }
@@ -130,8 +162,9 @@ internal class UpdateViewModel(private val app: Application) : AndroidViewModel(
     @Suppress("DEPRECATION")
     fun install(launch: (Intent) -> Unit) {
         val release = ui.value.release ?: return
-        if (ui.value.busy || !ui.value.ready) return
+        if (ui.value.busy || !ui.value.ready || BuildConfig.DEBUG) return
         val pm = app.packageManager
+        ui.update { it.copy(installing = true, note = null) }
         viewModelScope.launch {
             try {
                 if (!pm.canRequestPackageInstalls()) {
@@ -153,7 +186,9 @@ internal class UpdateViewModel(private val app: Application) : AndroidViewModel(
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
-                ui.update { it.copy(ready = false, note = "Не удалось запустить установку. Скачайте обновление заново.") }
+                ui.update { it.copy(ready = false, retry = true, note = "Не удалось запустить установку. Скачайте обновление заново.") }
+            } finally {
+                ui.update { it.copy(installing = false) }
             }
         }
     }

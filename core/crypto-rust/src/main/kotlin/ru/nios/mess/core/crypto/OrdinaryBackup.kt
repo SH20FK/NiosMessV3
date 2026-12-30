@@ -19,7 +19,8 @@ data class OrdinaryIdentity(val userId: Long, val epoch: String, val dh: String,
     }
 
     fun matches(keys: StoredIdentityKeys?): Boolean =
-        keys != null && keys.epoch == epoch && keys.dhPublicB64 == dh && keys.edPublicB64 == ed
+        keys != null && (keys.ownerId == null || keys.ownerId == userId) &&
+            keys.epoch == epoch && keys.dhPublicB64 == dh && keys.edPublicB64 == ed
 
     // Field order is part of Flutter's backup authentication data and displayed fingerprint.
     private fun canonical() = buildJsonObject {
@@ -113,7 +114,7 @@ object OrdinaryBackup {
         val binding = "niosmess-register-v1:${pub.userId}:${pub.epoch}:${pub.dh}:${pub.ed}:$backup"
         return StoredIdentityKeys(
             pub.epoch, dh, pub.dh, ed, pub.ed, recovery.b64(), backup,
-            OrdinaryWire.sign(ed, binding), registeredOnServer = registered,
+            OrdinaryWire.sign(ed, binding), registeredOnServer = registered, ownerId = pub.userId,
         )
     }
 }

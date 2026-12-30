@@ -38,6 +38,13 @@ jobs:
           distribution: temurin
           java-version: '17'
           cache: gradle
+      - name: Configure push notifications when available
+        env:
+          FIREBASE_CONFIG: ${{ secrets.ANDROID_GOOGLE_SERVICES_JSON }}
+        run: |
+          if [ -n "$FIREBASE_CONFIG" ]; then
+            printf '%s' "$FIREBASE_CONFIG" > app/google-services.json
+          fi
       - name: Install Android SDK
         run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.1" "build-tools;36.0.0"'
       - name: Test and build the unsigned APK
@@ -56,6 +63,22 @@ jobs:
             grep -Fx "lib/$abi/libnios_crypto.so" "$RUNNER_TEMP/entries"
             grep -Fx "lib/$abi/libjnidispatch.so" "$RUNNER_TEMP/entries"
           done < "$RUNNER_TEMP/abis"
+          "$ANDROID_HOME/build-tools/36.0.0/zipalign" -c -P 16 4 "$apk"
+          while IFS= read -r lib; do
+            unzip -p "$apk" "$lib" > "$RUNNER_TEMP/verify.so"
+            readelf -lW "$RUNNER_TEMP/verify.so" > "$RUNNER_TEMP/segments"
+            loads=0
+            while read -r type offset address rest; do
+              [[ "$type" == LOAD ]] || continue
+              alignment="${rest##* }"
+              if (( alignment < 16384 || address % 16384 != offset % 16384 )); then
+                echo "Incompatible 16 KB page alignment in $lib"
+                exit 1
+              fi
+              loads=$((loads + 1))
+            done < "$RUNNER_TEMP/segments"
+            (( loads > 0 ))
+          done < <(grep -E '^lib/.+\.so$' "$RUNNER_TEMP/entries")
       - name: Validate release packaging with a disposable key
         if: github.event_name == 'push' || !inputs.publish
         shell: bash

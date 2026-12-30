@@ -45,7 +45,11 @@ internal fun ChatComposer(
     onCancel: () -> Unit,
     onJump: () -> Unit,
     onTyping: () -> Unit,
-    onSend: (String) -> Unit,
+    loadStickers: (suspend () -> Result<List<ru.nios.mess.core.data.StickerPack>>)?,
+    onSticker: suspend (ru.nios.mess.core.data.ChatSticker) -> Boolean,
+    onSchedule: () -> Unit,
+    onUpload: ChatUpload,
+    onSend: (String, (Boolean) -> Unit) -> Unit,
 ) {
     val color = MaterialTheme.colorScheme
     val motion = MaterialTheme.motionScheme
@@ -72,8 +76,9 @@ internal fun ChatComposer(
         }
     }
     BackHandler(emoji || source != null) { if (emoji) emoji = false else onCancel() }
-    val ready by remember { derivedStateOf { draft.text.isNotBlank() } }
-    val canSend = ready && ownId != null
+    val ready by remember(draft) { derivedStateOf { draft.text.isNotBlank() } }
+    var saving by remember(draft) { mutableStateOf(false) }
+    val canSend = ready && ownId != null && !saving
     val corner by animateDpAsState(if (source != null || ready) 20.dp else 30.dp, motion.fastSpatialSpec(), label = "composer")
     Surface(Modifier.fillMaxWidth().navigationBarsPadding().padding(10.dp, 8.dp),
         shape = RoundedCornerShape(corner), color = color.surfaceContainerLowest, shadowElevation = 2.dp) {
@@ -93,6 +98,10 @@ internal fun ChatComposer(
             AnimatedVisibility(emoji, enter = if (reduced) fadeIn() else expandVertically(motion.defaultSpatialSpec()),
                 exit = if (reduced) fadeOut() else shrinkVertically(motion.defaultSpatialSpec())) {
                 Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
+                    if (loadStickers != null && ownId != null) StickerPicker(loadStickers, onSticker) {
+                        emoji = false
+                        haptics(NiosHaptic.Confirm)
+                    }
                     listOf("🙂","❤️","😂","👍","🔥","🥹","✨","🤝","💙","👀","🙌","😅","😮","😢","👏","💯").forEach { symbol ->
                         IconButton({
                             draft.edit {
@@ -123,21 +132,42 @@ internal fun ChatComposer(
                             input()
                         }
                     })
-                val bg by animateColorAsState(if (canSend) color.primary else color.surfaceContainerHigh,
-                    motion.fastEffectsSpec(), label = "send")
-                val r by animateDpAsState(if (canSend) 16.dp else 24.dp, motion.fastSpatialSpec(), label = "sendRadius")
-                Surface(enabled = canSend, color = bg, shape = RoundedCornerShape(r),
-                    modifier = Modifier.size(48.dp).statePulse(canSend),
-                    onClick = {
-                        if (draft.text.isNotBlank() && canSend) {
-                            haptics(NiosHaptic.Confirm)
-                            onSend(withExcerpt(draft.text.toString().trim(), excerpt))
-                            draft.clearText()
-                            emoji = false
+                key(ownId, draft) {
+                    ChatAttachmentActions(
+                        enabled = ownId != null && !saving,
+                        showMic = !ready,
+                        draft = draft,
+                        excerpt = excerpt,
+                        replying = source != null,
+                        onOpen = { emoji = false; keyboard?.hide() },
+                        onUpload = onUpload,
+                        onSchedule = onSchedule,
+                        onQueued = { onCancel(); haptics(NiosHaptic.Confirm) },
+                    )
+                }
+                if (ready) {
+                    val bg by animateColorAsState(if (canSend) color.primary else color.surfaceContainerHigh,
+                        motion.fastEffectsSpec(), label = "send")
+                    val r by animateDpAsState(if (canSend) 16.dp else 24.dp, motion.fastSpatialSpec(), label = "sendRadius")
+                    Surface(enabled = canSend, color = bg, shape = RoundedCornerShape(r),
+                        modifier = Modifier.size(48.dp).statePulse(canSend),
+                        onClick = {
+                            if (draft.text.isNotBlank() && canSend) {
+                                val original = draft.text.toString()
+                                saving = true
+                                onSend(withExcerpt(original.trim(), excerpt)) { stored ->
+                                    saving = false
+                                    if (stored && draft.text.toString() == original) {
+                                        draft.clearText()
+                                        emoji = false
+                                        haptics(NiosHaptic.Confirm)
+                                    }
+                                }
+                            }
+                        }) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(Icons.Rounded.ArrowUpward, "Отправить", tint = if (canSend) color.onPrimary else color.onSurfaceVariant)
                         }
-                    }) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(Icons.Rounded.ArrowUpward, "Отправить", tint = if (canSend) color.onPrimary else color.onSurfaceVariant)
                     }
                 }
             }

@@ -47,6 +47,15 @@ class KeyPairing internal constructor(
 /** Manual device linking from the legacy Flutter client and recovery via its offline code. */
 class KeyTransferRepository(private val wsClient: NiosWsClient) {
 
+    suspend fun needsTransfer(): Boolean = withContext(Dispatchers.IO) {
+        val session = session()
+        val remote = status(session)
+        val current = session.identity
+        remote.identity != null && !remote.backup.isNullOrBlank() &&
+            (current?.registeredOnServer != true ||
+                remote.identity?.publicIdentity()?.matches(current) != true || current.backupB64 != remote.backup)
+    }
+
     suspend fun isReady(): Boolean = withContext(Dispatchers.IO) {
         val session = session()
         val remote = status(session)

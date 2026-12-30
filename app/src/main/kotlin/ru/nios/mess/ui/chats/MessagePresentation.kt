@@ -90,9 +90,8 @@ internal fun splitReply(text: String, source: MessageEntity?): ReplyContent {
     return ReplyContent(text.substring(end + 2), quote)
 }
 
-private val profileLink = Regex("""https://ni-os[.]ru/u/([A-Za-z0-9_]{1,64})/?""", RegexOption.IGNORE_CASE)
 
 internal fun searchTerm(input: String): String {
     val value = input.trim()
-    return profileLink.matchEntire(value)?.groupValues?.get(1) ?: value.removePrefix("@")
+    return (parseChatLink(value) as? ChatLink.User)?.name ?: value.removePrefix("@")
 }

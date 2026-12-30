@@ -3,23 +3,19 @@
 package ru.nios.mess.ui.chats
 
 import androidx.compose.animation.*
-import androidx.compose.animation.core.*
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.*
+import androidx.compose.material.icons.automirrored.rounded.Forward
 import androidx.compose.material.icons.automirrored.rounded.Reply
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import ru.nios.mess.core.data.ChatEntity
 import ru.nios.mess.core.data.MessageEntity
 import ru.nios.mess.core.designsystem.*
 import android.content.ClipData
@@ -29,7 +25,7 @@ import android.widget.Toast
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextRange
-import androidx.compose.foundation.text.input.rememberTextFieldState
+import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.input.TextFieldLineLimits
 
 @Composable
@@ -40,9 +36,56 @@ internal fun MessageActions(
     reply: (String?) -> Unit,
     react: (String) -> Unit,
     delete: () -> Unit,
+    chats: List<ChatEntity>,
+    secret: Boolean,
+    onEdit: suspend (String) -> Boolean,
+    onForward: suspend (Long?) -> Boolean,
 ) {
-    var selecting by remember(message.id) { mutableStateOf(false) }
-    var confirm by remember { mutableStateOf(false) }
+    val source = chats.firstOrNull { it.id == message.chatId }
+    if (secret || source == null || source.isSecret || message.isDeleted || message.id <= 0 ||
+        ownId == null || ownId <= 0) {
+        LaunchedEffect(Unit) { close() }
+        return
+    }
+    val textAvailable = remember(message) { message.hasActionableText() }
+    var action by remember(ownId, message.chatId, message.id) { mutableStateOf<TextAction?>(null) }
+    var reporting by remember(ownId, message.chatId, message.id) { mutableStateOf(false) }
+    val reportable = message.canReport(ownId, source)
+    if (reporting) {
+        if (reportable) MessageReportSheet(message, ownId, close)
+        else LaunchedEffect(Unit) { close() }
+        return
+    }
+    val current = action
+    if (current != null) {
+        if (!textAvailable || (current == TextAction.Edit && ownId != message.senderId)) {
+            LaunchedEffect(Unit) { close() }
+        } else {
+            MessageTextActionSheet(current, message, chats, close, onEdit, onForward)
+        }
+        return
+    }
+    MessageActionMenu(message, ownId, close, reply, react, delete, textAvailable,
+        canSave = !source.isSaved && chats.none { it.isSaved && (it.isSecret || it.id <= 0) },
+        report = if (reportable) ({ reporting = true }) else null,
+        choose = { action = it })
+}
+
+@Composable
+private fun MessageActionMenu(
+    message: MessageEntity,
+    ownId: Long,
+    close: () -> Unit,
+    reply: (String?) -> Unit,
+    react: (String) -> Unit,
+    delete: () -> Unit,
+    textAvailable: Boolean,
+    canSave: Boolean,
+    report: (() -> Unit)?,
+    choose: (TextAction) -> Unit,
+) {
+    var selecting by remember(message.text, textAvailable) { mutableStateOf(false) }
+    var confirm by remember(message.id) { mutableStateOf(false) }
     val context = LocalContext.current
     val color = MaterialTheme.colorScheme
     val type = MaterialTheme.typography
@@ -64,8 +107,8 @@ internal fun MessageActions(
         }, label = "quoteSelection") { choosing ->
             Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 18.dp)
                 .padding(bottom = 16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                if (choosing) {
-                    val value = rememberTextFieldState(message.text, TextRange(0, message.text.length))
+                if (choosing && copyable) {
+                    val value = remember(message.text) { TextFieldState(message.text, TextRange(0, message.text.length)) }
                     val fragment = value.text.substring(value.selection.min, value.selection.max).trim()
                     Text("Выделите фрагмент", style = type.headlineSmall)
                     Text("Удерживайте текст и перемещайте границы выделения.",
@@ -92,6 +135,16 @@ internal fun MessageActions(
                     }
                     DropdownMenuItem({ Text("Ответить") }, { close(); reply(null) },
                         leadingIcon = { Icon(Icons.AutoMirrored.Rounded.Reply, null) })
+                    if (textAvailable) {
+                        if (ownId == message.senderId) DropdownMenuItem(
+                            { Text("Изменить") }, { choose(TextAction.Edit) },
+                            leadingIcon = { Icon(Icons.Rounded.Edit, null) })
+                        DropdownMenuItem({ Text("Переслать") }, { choose(TextAction.Forward) },
+                            leadingIcon = { Icon(Icons.AutoMirrored.Rounded.Forward, null) })
+                        if (canSave) DropdownMenuItem(
+                            { Text("Сохранить в Избранное") }, { choose(TextAction.Save) },
+                            leadingIcon = { Icon(Icons.Rounded.BookmarkAdd, null) })
+                    }
                     if (copyable) {
                         DropdownMenuItem({ Text("Цитировать фрагмент") }, { selecting = true },
                             leadingIcon = { Icon(Icons.Rounded.FormatQuote, null) })
@@ -107,6 +160,9 @@ internal fun MessageActions(
                             close()
                         }, leadingIcon = { Icon(Icons.Rounded.ContentCopy, null) })
                     }
+                    if (report != null) DropdownMenuItem(
+                        { Text("Пожаловаться на сообщение") }, report,
+                        leadingIcon = { Icon(Icons.Rounded.Flag, null) })
                     if (ownId == message.senderId) DropdownMenuItem(
                         { Text("Удалить", color = color.error) }, { confirm = true },
                         leadingIcon = { Icon(Icons.Rounded.DeleteOutline, null, tint = color.error) })

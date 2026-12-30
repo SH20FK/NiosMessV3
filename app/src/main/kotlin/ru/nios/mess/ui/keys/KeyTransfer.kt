@@ -25,9 +25,14 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
@@ -40,6 +45,10 @@ import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
 import com.google.mlkit.vision.barcode.common.Barcode
 import kotlinx.coroutines.*
 import ru.nios.mess.core.data.KeyTransferRepository
+import ru.nios.mess.core.designsystem.ExpressivePrimaryButton
+import ru.nios.mess.core.designsystem.NiosHaptic
+import ru.nios.mess.core.designsystem.rememberNiosHaptics
+import ru.nios.mess.core.designsystem.rememberReducedMotion
 import ru.nios.mess.ui.auth.VerificationQr
 
 @Composable
@@ -53,7 +62,7 @@ internal fun TransferCard(repository: KeyTransferRepository, onImported: () -> U
             Icon(Icons.Rounded.PhonelinkLock, null)
             Column(Modifier.weight(1f)) {
                 Text("Ключи переписки", style = MaterialTheme.typography.titleMediumEmphasized)
-                Text("Перенос между устройствами и восстановление", style = MaterialTheme.typography.bodyMedium)
+                Text("Перенос из старой версии, подключение и восстановление", style = MaterialTheme.typography.bodyMedium)
             }
             Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, null)
         }
@@ -63,6 +72,43 @@ internal fun TransferCard(repository: KeyTransferRepository, onImported: () -> U
 
 private enum class Step { CHECK, RECEIVE, WAIT, RESTORE, SEND, ENTER, CONFIRM, REVEAL, IMPORTED, SENT }
 
+private const val OLD_SETTINGS = "«Настройки» → «Приватность и безопасность» → «Секретные чаты»"
+
+@Composable
+private fun TransferNotice() {
+    val colors = MaterialTheme.colorScheme
+    Surface(color = colors.secondaryContainer, shape = MaterialTheme.shapes.large) {
+        Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text("Не удаляйте старое приложение", style = MaterialTheme.typography.titleSmallEmphasized)
+            Text("Сообщения до смены ключа могут не открыться. Секретные чаты, черновики и " +
+                "неотправленные сообщения не переносятся.", style = MaterialTheme.typography.bodyMedium)
+        }
+    }
+}
+
+@Composable
+private fun PairingInstructions(code: String, showQr: Boolean) {
+    val context = LocalContext.current
+    val type = MaterialTheme.typography
+    Text("Ждём подтверждения · Код действует 10 минут", style = type.labelLarge,
+        color = MaterialTheme.colorScheme.primary)
+    if (showQr) {
+        Text("На телефоне с доступом к чатам откройте в V3 «Настройки» → «Ключи переписки» → " +
+            "«Подключить телефон». Нажмите «Сканировать QR» и подтвердите перенос.", style = type.bodyMedium)
+        Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+            VerificationQr(code, "QR-код подключения устройства")
+        }
+    } else {
+        Text("Обе версии на этом телефоне", style = type.titleMediumEmphasized)
+        Text("1. Скопируйте код и переключитесь в старое приложение, не закрывая это окно.", style = type.bodyMedium)
+        Text("2. Откройте $OLD_SETTINGS. В разделе «Подключить другое устройство» вставьте код в поле «Код подключения».",
+            style = type.bodyMedium)
+        Text("3. Нажмите «Передать ключи» и вернитесь сюда.", style = type.bodyMedium)
+    }
+    Text("Никому не отправляйте код.", style = type.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    ExpressivePrimaryButton("Скопировать код подключения", { copyRequest(context, code) })
+}
+
 // Only the dialog composition holds codes. Never put them into saved state or navigation arguments.
 @Composable
 @Suppress("DEPRECATION")
@@ -71,6 +117,7 @@ internal fun KeyTransferDialog(repository: KeyTransferRepository, close: () -> U
     val owner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
     var step by remember { mutableStateOf(Step.CHECK) }
+    var showQr by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
     var input by remember { mutableStateOf("") }
@@ -110,7 +157,7 @@ internal fun KeyTransferDialog(repository: KeyTransferRepository, close: () -> U
             }
         } else if (target == Step.SENT) {
             val value = input
-            perform("Проверьте код устройства и срок действия запроса.") {
+            perform("Проверьте код подключения и срок действия запроса.") {
                 repository.approvePairing(value)
                 withContext(Dispatchers.Main) { move(Step.SENT) }
             }
@@ -190,15 +237,30 @@ internal fun KeyTransferDialog(repository: KeyTransferRepository, close: () -> U
     }
     val colors = MaterialTheme.colorScheme
     val motion = MaterialTheme.motionScheme
+    val reducedMotion = rememberReducedMotion()
+    val haptics = rememberNiosHaptics()
+    val scroll = rememberScrollState()
+    LaunchedEffect(error) {
+        if (error != null && step != Step.WAIT) scroll.scrollTo(0)
+    }
+    LaunchedEffect(step) {
+        scroll.scrollTo(0)
+        if (step == Step.IMPORTED || step == Step.SENT) haptics(NiosHaptic.Confirm)
+    }
     Dialog(onDismissRequest = { if (!busy) close() },
         properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn, usePlatformDefaultWidth = false)) {
         Surface(Modifier.padding(16.dp).widthIn(max = 440.dp).fillMaxWidth().imePadding(),
             color = colors.surfaceContainerHigh, shape = MaterialTheme.shapes.extraLarge) {
-            Column(Modifier.verticalScroll(rememberScrollState()).padding(22.dp),
+            Column(Modifier.verticalScroll(scroll).padding(20.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("Ключи переписки", Modifier.weight(1f), style = MaterialTheme.typography.titleLargeEmphasized)
+                    Text("Ключи переписки", Modifier.weight(1f).semantics { heading() },
+                        style = MaterialTheme.typography.titleLargeEmphasized)
                     IconButton(onClick = close, enabled = !busy) { Icon(Icons.Rounded.Close, "Закрыть") }
+                }
+                error?.let {
+                    Text(it, Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                        color = colors.error, style = MaterialTheme.typography.bodyMedium)
                 }
                 AnimatedContent(step, transitionSpec = {
                     (fadeIn(motion.defaultEffectsSpec()) togetherWith fadeOut(motion.fastEffectsSpec())).using(null)
@@ -206,47 +268,66 @@ internal fun KeyTransferDialog(repository: KeyTransferRepository, close: () -> U
                     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         when (page) {
                             Step.CHECK -> {
-                                Text("Проверяем ключи этого устройства…")
-                                if (!busy && error != null) Button({ checkStatus() }) { Text("Повторить") }
+                                if (error == null) Text("Проверяем ключи этого устройства…")
+                                else ExpressivePrimaryButton("Повторить", ::checkStatus, enabled = !busy)
                             }
                             Step.RECEIVE -> {
-                                Text("Откройте переписку на этом устройстве. Понадобится старый телефон с доступом к сообщениям или сохранённый код.")
-                                Button({ move(Step.WAIT) }) { Text("Подключить через старый телефон") }
-                                OutlinedButton({ move(Step.RESTORE) }) { Text("У меня есть код восстановления") }
+                                Text("Чтобы перенести текущий ключ обычных чатов, используйте один и тот же аккаунт.")
+                                TransferNotice()
+                                ExpressivePrimaryButton("Из старой версии на этом телефоне", {
+                                    showQr = false
+                                    move(Step.WAIT)
+                                })
+                                OutlinedButton({ move(Step.RESTORE) }, Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
+                                    Text("Ввести код восстановления", textAlign = TextAlign.Center)
+                                }
+                                Text("Если старая версия на другом телефоне, посмотрите код восстановления в её настройках.",
+                                    style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
+                                TextButton({ showQr = true; move(Step.WAIT) }, Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
+                                    Text("Показать QR для V3", textAlign = TextAlign.Center)
+                                }
                             }
                             Step.WAIT -> {
-                                Text("В старой версии откройте «Секретные чаты» и вставьте код устройства. В новой выберите «Подключить телефон» и отсканируйте QR.")
                                 if (page == step && secret.isNotBlank()) {
-                                    Box(Modifier.align(Alignment.CenterHorizontally)) {
-                                        VerificationQr(secret, "Код подключения устройства")
-                                    }
-                                    FilledTonalButton({ copyRequest(context, secret) }) { Text("Скопировать код устройства") }
-                                    Text("Ждём подтверждения. Код действует 10 минут.", style = MaterialTheme.typography.bodyMedium)
-                                } else LoadingIndicator()
-                                TextButton({ move(Step.RECEIVE) }) { Text("Отменить запрос") }
+                                    PairingInstructions(secret, showQr)
+                                } else if (page == step) {
+                                    Text("Создаём код подключения…")
+                                    if (!reducedMotion) LinearProgressIndicator(Modifier.fillMaxWidth())
+                                }
+                                TextButton({ move(Step.RECEIVE) }, Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
+                                    Text("Отменить запрос")
+                                }
                             }
                             Step.RESTORE -> {
-                                Text("Введите личный код восстановления со старого устройства. Никому его не сообщайте.")
+                                Text("Введите сохранённый код или найдите его в старой версии.")
+                                Text("Откройте $OLD_SETTINGS. В разделе «Ключ восстановления» нажмите «Показать ключ». " +
+                                    "Введите его здесь. Никому не сообщайте этот код.", style = MaterialTheme.typography.bodyMedium)
                                 OutlinedTextField(input, { if (it.length <= 256) input = it.trim() },
+                                    modifier = Modifier.fillMaxWidth(),
                                     label = { Text("Код восстановления") }, singleLine = true,
                                     enabled = !busy, visualTransformation = PasswordVisualTransformation(),
                                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false))
-                                Button({
+                                ExpressivePrimaryButton("Восстановить", {
                                     val code = input
                                     perform("Не удалось восстановить ключи. Проверьте код и подключение.") {
                                         repository.restore(code)
                                         withContext(Dispatchers.Main) { move(Step.IMPORTED); imported() }
                                     }
-                                }, enabled = !busy && input.isNotBlank()) { Text("Восстановить") }
+                                }, enabled = !busy && input.isNotBlank())
                                 TextButton({ move(Step.RECEIVE) }, enabled = !busy) { Text("Другой способ") }
                             }
                             Step.SEND -> {
-                                Text("У этого телефона есть доступ к переписке. С него можно подтвердить другое устройство того же аккаунта.")
-                                Button({ move(Step.ENTER) }, enabled = !busy) { Text("Подключить телефон") }
-                                OutlinedButton({ verify(Step.REVEAL) }, enabled = !busy) { Text("Показать код восстановления") }
+                                Text("На этом телефоне уже есть текущий ключ. Вы можете подключить другое устройство того же аккаунта.")
+                                ExpressivePrimaryButton("Подключить телефон", { move(Step.ENTER) }, enabled = !busy)
+                                OutlinedButton({ verify(Step.REVEAL) }, Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                                    enabled = !busy) {
+                                    Text("Показать код восстановления", textAlign = TextAlign.Center)
+                                }
+                                TransferNotice()
                             }
                             Step.ENTER -> {
-                                Text("На новом телефоне запросите перенос ключей. Используйте код с его экрана.")
+                                Text("На новом телефоне откройте «Ключи переписки» и выберите «Показать QR для V3». " +
+                                    "На этом телефоне отсканируйте QR или вставьте код подключения.")
                                 FilledTonalButton({
                                     val options = GmsBarcodeScannerOptions.Builder()
                                         .setBarcodeFormats(Barcode.FORMAT_QR_CODE).build()
@@ -262,35 +343,44 @@ internal fun KeyTransferDialog(repository: KeyTransferRepository, close: () -> U
                                         }
                                 }) { Icon(Icons.Rounded.QrCodeScanner, null); Spacer(Modifier.width(8.dp)); Text("Сканировать QR") }
                                 OutlinedTextField(input, { if (it.length <= 1024) input = it.trim() },
-                                    label = { Text("Код устройства") }, singleLine = true,
-                                    keyboardOptions = KeyboardOptions(autoCorrectEnabled = false))
-                                Button({ move(Step.CONFIRM) }, enabled = input.isNotBlank()) { Text("Продолжить") }
+                                    modifier = Modifier.fillMaxWidth(), label = { Text("Код подключения") }, singleLine = true,
+                                    visualTransformation = PasswordVisualTransformation(),
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false))
+                                ExpressivePrimaryButton("Продолжить", { move(Step.CONFIRM) }, enabled = input.isNotBlank())
+                                TextButton({ move(Step.SEND) }) { Text("Назад") }
                             }
                             Step.CONFIRM -> {
                                 Text("Открыть доступ к сообщениям?", style = MaterialTheme.typography.titleMediumEmphasized)
                                 Text("Подтверждайте только код со своего нового телефона. Если вам прислали код в сообщении, отмените перенос.")
-                                Button({ verify(Step.SENT) }, enabled = !busy) { Text("Подтвердить перенос") }
+                                ExpressivePrimaryButton("Подтвердить перенос", { verify(Step.SENT) }, enabled = !busy)
                                 TextButton({ move(Step.ENTER) }, enabled = !busy) { Text("Отменить") }
                             }
                             Step.REVEAL -> {
                                 Text("Запишите личный код в надёжном месте. Он откроет доступ к переписке. Через минуту код скроется.")
                                 if (page == step) Text(secret, fontFamily = FontFamily.Monospace, color = colors.primary,
                                     style = MaterialTheme.typography.titleMedium)
-                                Button({ move(Step.SEND) }) { Text("Скрыть код") }
+                                ExpressivePrimaryButton("Скрыть код", { move(Step.SEND) })
                             }
                             Step.IMPORTED, Step.SENT -> {
-                                Text(if (page == Step.IMPORTED) "Ключи восстановлены. Откройте чат, чтобы загрузить переписку."
-                                    else "Перенос подтверждён. Дождитесь завершения на новом устройстве.")
-                                Button(close) { Text("Готово") }
+                                Row(verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Icon(Icons.Rounded.CheckCircle, null, tint = colors.primary)
+                                    Text(if (page == Step.IMPORTED) "Текущий ключ получен" else "Перенос подтверждён",
+                                        Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                                        style = MaterialTheme.typography.titleMediumEmphasized)
+                                }
+                                if (page == Step.IMPORTED) {
+                                    Text("Откройте важные чаты и «Избранное». Проверьте, читаются ли старые и недавние сообщения.")
+                                } else {
+                                    Text("На новом телефоне дождитесь получения ключа. Проверьте старые и недавние сообщения в важных чатах.")
+                                }
+                                TransferNotice()
+                                ExpressivePrimaryButton("Готово", close)
                             }
                         }
                     }
                 }
-                if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
-                error?.let { Text(it, color = colors.error, style = MaterialTheme.typography.bodyMedium) }
-                if (step == Step.RECEIVE || step == Step.SEND) Text(
-                    "Отдельные секретные чаты остаются на исходном устройстве.",
-                    color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+                if (busy && !reducedMotion) LinearProgressIndicator(Modifier.fillMaxWidth())
             }
         }
     }

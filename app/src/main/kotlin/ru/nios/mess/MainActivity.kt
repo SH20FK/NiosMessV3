@@ -59,6 +59,14 @@ class MainActivity : ComponentActivity() {
     @Inject lateinit var vault: AndroidKeyStoreVault
     @Inject lateinit var wsClient: NiosWsClient
 
+    private var inbound by mutableStateOf<android.content.Intent?>(null)
+
+    override fun onNewIntent(intent: android.content.Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        inbound = intent
+    }
+
     private val niosTabRequest = 7309
 
     // A dedicated request code lets Android dismiss only the tab we launched after approval.
@@ -75,6 +83,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+        if (savedInstanceState == null) inbound = intent
         lifecycleScope.launch {
             wsClient.connectionState.collect {
                 if (it == WsConnectionState.Connected) finishActivity(niosTabRequest)
@@ -160,23 +169,27 @@ class MainActivity : ComponentActivity() {
                         AppRootState.WORKSPACE -> {
                             val accountId = remember { wsClient.accountId }
                             val wsVm: WorkspaceViewModel = hiltViewModel(key = "workspace-$accountId")
-                            WorkspaceShell(
-                                viewModel = wsVm,
-                                appearance = appearance,
-                                onSetPalette = { palette ->
-                                    scope.launch { appearanceStore.setPalette(palette.name) }
-                                },
-                                onSetThemeMode = { mode ->
-                                    scope.launch { appearanceStore.setThemeMode(mode.name) }
-                                },
-                                onSetAmoledBlack = { enabled ->
-                                    scope.launch { appearanceStore.setAmoledBlack(enabled) }
-                                },
-                                onMeshMotion = { enabled ->
-                                    scope.launch { appearanceStore.setMeshMotion(enabled) }
-                                },
-                                onLoggedOut = { rootState = AppRootState.AUTH },
-                            )
+                            if (accountId != null) ru.nios.mess.ui.lock.SessionGate(accountId) {
+                                WorkspaceShell(
+                                    viewModel = wsVm,
+                                    incoming = inbound,
+                                    consumed = { inbound = null },
+                                    appearance = appearance,
+                                    onSetPalette = { palette ->
+                                        scope.launch { appearanceStore.setPalette(palette.name) }
+                                    },
+                                    onSetThemeMode = { mode ->
+                                        scope.launch { appearanceStore.setThemeMode(mode.name) }
+                                    },
+                                    onSetAmoledBlack = { enabled ->
+                                        scope.launch { appearanceStore.setAmoledBlack(enabled) }
+                                    },
+                                    onMeshMotion = { enabled ->
+                                        scope.launch { appearanceStore.setMeshMotion(enabled) }
+                                    },
+                                    onLoggedOut = { rootState = AppRootState.AUTH },
+                                )
+                            }
                         }
 
                         AppRootState.REGION_BLOCKED -> {

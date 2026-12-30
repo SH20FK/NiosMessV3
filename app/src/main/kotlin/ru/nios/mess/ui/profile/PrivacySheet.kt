@@ -11,28 +11,21 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
-import androidx.lifecycle.ViewModel
-import dagger.hilt.android.lifecycle.HiltViewModel
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.launch
-import ru.nios.mess.core.data.MessengerRepository
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import ru.nios.mess.core.designsystem.NiosSectionContainer
 import ru.nios.mess.core.designsystem.rememberReducedMotion
 import ru.nios.mess.core.network.PrivacyRuleDto
 import ru.nios.mess.core.network.PrivacySettingsDto
-import javax.inject.Inject
-
-@HiltViewModel
-internal class PrivacyViewModel @Inject constructor(
-    private val repository: MessengerRepository,
-) : ViewModel() {
-    suspend fun load() = repository.getPrivacy()
-    suspend fun save(rule: PrivacyRuleDto, revision: Long) = repository.changePrivacy(rule, revision)
-}
+import ru.nios.mess.core.network.WsConnectionState
 
 private val Policies = linkedMapOf("everyone" to "Все", "contacts" to "Мои контакты", "nobody" to "Никто")
 private val ProfileRules = linkedMapOf(
@@ -41,6 +34,9 @@ private val ProfileRules = linkedMapOf(
     "last_seen" to ("Время посещения" to Icons.Rounded.Schedule),
     "phone" to ("Номер телефона" to Icons.Rounded.Phone),
     "birthday" to ("День рождения" to Icons.Rounded.Cake),
+    "gifts" to ("Подарки" to Icons.Rounded.CardGiftcard),
+    "saved_music" to ("Сохранённая музыка" to Icons.Rounded.MusicNote),
+    "forwards" to ("Ссылка на меня при пересылке" to Icons.Rounded.Link),
 )
 private val ChatRules = linkedMapOf(
     "messages" to ("Личные сообщения" to Icons.Rounded.ChatBubble),
@@ -52,10 +48,17 @@ private val ChatRules = linkedMapOf(
 @Composable
 internal fun PrivacySheet(close: () -> Unit) {
     val vm: PrivacyViewModel = hiltViewModel(LocalActivity.current as ComponentActivity)
-    // The dialog owns the snapshot. Never retain another account's exceptions across logout.
+    val owner = rememberSaveable { mutableStateOf<Long?>(vm.owner) }.value
+    val connection by vm.connection.collectAsStateWithLifecycle()
+    if (owner == null || owner <= 0L || owner != vm.owner || connection is WsConnectionState.AuthRequired) {
+        LaunchedEffect(Unit) { close() }
+        return
+    }
     val scope = rememberCoroutineScope()
     var snapshot by remember { mutableStateOf<PrivacySettingsDto?>(null) }
-    var selected by remember { mutableStateOf<PrivacyRuleDto?>(null) }
+    var original by rememberSaveable { mutableStateOf<String?>(null) }
+    var revision by rememberSaveable { mutableLongStateOf(0L) }
+    var showBlocked by rememberSaveable { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
     fun reload(clearError: Boolean = true) {
@@ -63,13 +66,18 @@ internal fun PrivacySheet(close: () -> Unit) {
         snapshot = null
         if (clearError) error = null
         scope.launch {
-            vm.load().onSuccess { snapshot = it }.onFailure { error = "Не удалось загрузить правила приватности." }
+            vm.load(owner).onSuccess { snapshot = it }.onFailure {
+                error = listOfNotNull(error, "Не удалось загрузить правила приватности.").joinToString(" ")
+            }
             busy = false
         }
     }
     LaunchedEffect(vm) { reload() }
 
-    ProfileModal("Приватность", close) {
+    ProfileModal("Приватность", close, canDismiss = !busy || original == null) {
+        ProfileRow(0, 1, Icons.Rounded.Block, "Заблокированные", "Посмотреть список или добавить человека") {
+            showBlocked = true
+        }
         error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         if (busy) {
             if (rememberReducedMotion()) Text("Загружаем…") else LinearProgressIndicator(Modifier.fillMaxWidth())
@@ -88,46 +96,75 @@ internal fun PrivacySheet(close: () -> Unit) {
                     val exceptions = rule.alwaysAllow.size + rule.neverAllow.size
                     ProfileRow(index, available.size, icon, name,
                         Policies.getValue(rule.policy) + if (exceptions == 0) "" else " · Исключений $exceptions") {
-                        if (!busy) selected = rule
+                        if (!busy) {
+                            revision = snapshot?.revision ?: 0L
+                            original = Json.encodeToString(rule)
+                            error = null
+                        }
                     }
                 }
             }
         }
     }
-    selected?.let { rule ->
-        var policy by remember(rule) { mutableStateOf(rule.policy) }
-        AlertDialog(onDismissRequest = { selected = null },
+    if (showBlocked) {
+        PrivacyPeopleDialog(vm, owner, PrivacyList.Blocked, close = { showBlocked = false })
+    }
+    original?.let { encoded ->
+        val rule = remember(encoded) { Json.decodeFromString<PrivacyRuleDto>(encoded) }
+        var draft by rememberSaveable(encoded) { mutableStateOf(encoded) }
+        val edited = remember(draft) { Json.decodeFromString<PrivacyRuleDto>(draft) }
+        var list by rememberSaveable { mutableStateOf<PrivacyList?>(null) }
+        val valid = edited.validExceptions(owner)
+        val dismiss = { original = null }
+        AlertDialog(onDismissRequest = { if (!busy) dismiss() },
             title = { Text((ProfileRules[rule.key] ?: ChatRules.getValue(rule.key)).first) },
             text = {
-                Column(Modifier.verticalScroll(rememberScrollState()).selectableGroup()) {
-                    Policies.forEach { (key, label) ->
-                        Row(Modifier.fillMaxWidth().heightIn(min = 52.dp)
-                            .selectable(policy == key, role = Role.RadioButton) { policy = key },
-                            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                            RadioButton(policy == key, null)
-                            Text(label)
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    Column(Modifier.selectableGroup()) {
+                        Policies.forEach { (key, label) ->
+                            Row(Modifier.fillMaxWidth().heightIn(min = 52.dp)
+                                .selectable(edited.policy == key, enabled = !busy, role = Role.RadioButton) {
+                                    draft = Json.encodeToString(edited.copy(policy = key))
+                                },
+                                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                RadioButton(edited.policy == key, null, enabled = !busy)
+                                Text(label)
+                            }
                         }
                     }
-                    if (rule.alwaysAllow.isNotEmpty() || rule.neverAllow.isNotEmpty())
-                        Text("Сохранятся ваши исключения. Всегда разрешено — ${rule.alwaysAllow.size}, запрещено — ${rule.neverAllow.size}.")
+                    NiosSectionContainer("Исключения") {
+                        ProfileRow(0, 2, Icons.Rounded.PersonAdd, PrivacyList.Always.title,
+                            "Выбрано · ${edited.alwaysAllow.size}") { if (!busy) list = PrivacyList.Always }
+                        ProfileRow(1, 2, Icons.Rounded.PersonRemove, PrivacyList.Never.title,
+                            "Выбрано · ${edited.neverAllow.size}") { if (!busy) list = PrivacyList.Never }
+                    }
+                    if (!valid) Text("Проверьте исключения. В каждом списке может быть до 500 человек. Удалите свой аккаунт и повторы.",
+                        color = MaterialTheme.colorScheme.error)
+                    if (busy) Text("Проверяем правила…")
+                    error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                 }
             },
-            dismissButton = { TextButton({ selected = null }) { Text("Отмена") } },
+            dismissButton = { TextButton(dismiss, enabled = !busy) { Text("Отмена") } },
             confirmButton = {
-                TextButton(enabled = policy != rule.policy, onClick = {
-                    val revision = snapshot?.revision ?: return@TextButton
-                    selected = null
+                TextButton(enabled = !busy && valid && edited != rule, onClick = {
                     busy = true
                     error = null
                     scope.launch {
-                        vm.save(rule.copy(policy = policy), revision).onFailure {
-                            error = if (it.message?.contains("RevisionConflict", ignoreCase = true) == true)
-                                "Правила изменились на другом устройстве. Проверьте их ещё раз."
-                            else "Не удалось сохранить правило. Проверьте подключение."
+                        val failure = vm.save(owner, rule, revision, edited).exceptionOrNull()
+                        if (failure != null && failure.message?.contains("RevisionConflict", ignoreCase = true) != true) {
+                            error = "Не удалось подтвердить сохранение. Проверьте подключение и повторите."
+                            busy = false
+                            return@launch
                         }
+                        if (failure != null) error = "Правила изменились на другом устройстве. Проверьте их ещё раз."
+                        dismiss()
                         reload(clearError = false)
                     }
                 }) { Text("Сохранить") }
             })
+        list?.let { mode ->
+            PrivacyPeopleDialog(vm, owner, mode, close = { list = null }, rule = edited,
+                update = { draft = Json.encodeToString(it) })
+        }
     }
 }

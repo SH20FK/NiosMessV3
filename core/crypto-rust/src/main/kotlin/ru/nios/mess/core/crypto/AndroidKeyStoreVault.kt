@@ -34,7 +34,17 @@ data class StoredIdentityKeys(
     val backupB64: String,
     val registerSignatureB64: String,
     val registeredOnServer: Boolean = false,
-)
+    // Kept with the identity so refreshing the login token also preserves the archive.
+    // Sessions written before this field existed inherit their owner from StoredSession.
+    val ownerId: Long? = null,
+    val previous: List<StoredIdentityKeys> = emptyList(),
+) {
+    init {
+        require(previous.all { it.previous.isEmpty() && !it.registeredOnServer && it.ownerId == ownerId })
+    }
+
+    override fun toString() = "StoredIdentityKeys(epoch=$epoch, previous=${previous.size})"
+}
 
 @Serializable
 data class StoredSession(
@@ -45,7 +55,19 @@ data class StoredSession(
     val displayName: String? = null,
     val email: String? = null,
     val identity: StoredIdentityKeys? = null,
-)
+) {
+    private fun ownIdentity() = identity?.takeIf {
+        userId != null && (it.ownerId == null || it.ownerId == userId)
+    }
+
+    fun decryptionKeys(): List<StoredIdentityKeys> =
+        ownIdentity()?.let { listOf(it) + it.previous }.orEmpty()
+
+    /** Select by the local recipient box, whose epoch can differ from the sender's. */
+    fun decryptionKey(epoch: String): StoredIdentityKeys? = ownIdentity()?.let { current ->
+        if (epoch == current.epoch) current else current.previous.firstOrNull { it.epoch == epoch }
+    }
+}
 
 @Serializable
 data class PendingMessage(
@@ -54,6 +76,9 @@ data class PendingMessage(
     val replyTo: Long?,
     val id: String = java.util.UUID.randomUUID().toString(),
     val failed: Boolean = false,
+    val sealedPacket: String? = null,
+    val attachment: String? = null,
+    val sticker: String? = null,
 )
 
 @Serializable
@@ -73,6 +98,7 @@ class AndroidKeyStoreVault(private val context: Context) {
     private val payloadKey = stringPreferencesKey("encrypted_session_v3")
     private val json = Json { ignoreUnknownKeys = true }
 
+    @Synchronized
     private fun getOrCreateMasterKey(): SecretKey {
         val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
         val existing = keyStore.getKey(keyAlias, null) as? SecretKey
@@ -101,19 +127,40 @@ class AndroidKeyStoreVault(private val context: Context) {
     /** A pairing response arriving after logout must never recreate or replace the session. */
     suspend fun updateIdentity(expected: StoredSession, identity: StoredIdentityKeys) = withContext(Dispatchers.IO) {
         require(expected.userId != null && !expected.messengerToken.isNullOrBlank())
-        val updated = expected.copy(identity = identity)
+        val updated = expected.withIdentity(identity)
         write(payloadKey, json.encodeToString(updated).encodeToByteArray(), expected)
         updated
     }
 
-    suspend fun saveOutbox(owner: Long, messages: List<PendingMessage>) = withContext(Dispatchers.IO) {
-        if (messages.isEmpty()) clearOutbox()
-        else write(outboxKey, json.encodeToString(StoredOutbox(owner, messages)).encodeToByteArray())
+    // Queue insertion and consumption of the corresponding draft are one durable edit.
+    suspend fun saveOutbox(
+        owner: Long, messages: List<PendingMessage>, drafts: Map<Long, ChatDraft>? = null,
+    ) = withContext(Dispatchers.IO) {
+        val outbox = messages.takeIf { it.isNotEmpty() }?.let {
+            encrypt(json.encodeToString(StoredOutbox(owner, it)).encodeToByteArray())
+        }
+        val remaining = drafts?.takeIf { it.isNotEmpty() }?.let {
+            encrypt(json.encodeToString(StoredDrafts(owner, it)).encodeToByteArray())
+        }
+        context.niosVaultDataStore.edit { prefs ->
+            check(prefs[payloadKey]?.let { decrypt<StoredSession>(it) }?.userId == owner)
+            if (outbox == null) prefs.remove(outboxKey) else prefs[outboxKey] = outbox
+            if (drafts != null) {
+                if (remaining == null) prefs.remove(draftsKey) else prefs[draftsKey] = remaining
+            }
+        }
+        Unit
     }
 
     suspend fun saveDrafts(owner: Long, drafts: Map<Long, ChatDraft>) = withContext(Dispatchers.IO) {
-        if (drafts.isEmpty()) clearDrafts()
-        else write(draftsKey, json.encodeToString(StoredDrafts(owner, drafts)).encodeToByteArray())
+        val encoded = drafts.takeIf { it.isNotEmpty() }?.let {
+            encrypt(json.encodeToString(StoredDrafts(owner, it)).encodeToByteArray())
+        }
+        context.niosVaultDataStore.edit { prefs ->
+            check(prefs[payloadKey]?.let { decrypt<StoredSession>(it) }?.userId == owner)
+            if (encoded == null) prefs.remove(draftsKey) else prefs[draftsKey] = encoded
+        }
+        Unit
     }
 
     suspend fun loadDrafts(owner: Long): Map<Long, ChatDraft> = withContext(Dispatchers.IO) {
@@ -139,6 +186,16 @@ class AndroidKeyStoreVault(private val context: Context) {
         plaintext: ByteArray,
         expected: StoredSession? = null,
     ) {
+        val encoded = encrypt(plaintext)
+        context.niosVaultDataStore.edit { prefs ->
+            if (expected != null) {
+                check(prefs[payloadKey]?.let { decrypt<StoredSession>(it) } == expected)
+            }
+            prefs[key] = encoded
+        }
+    }
+
+    private fun encrypt(plaintext: ByteArray): String {
         try {
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.ENCRYPT_MODE, getOrCreateMasterKey())
@@ -151,12 +208,7 @@ class AndroidKeyStoreVault(private val context: Context) {
             val encoded = Base64.encodeToString(packed, Base64.NO_WRAP)
             packed.fill(0)
             ciphertext.fill(0)
-            context.niosVaultDataStore.edit { prefs ->
-                if (expected != null) {
-                    check(prefs[payloadKey]?.let { decrypt<StoredSession>(it) } == expected)
-                }
-                prefs[key] = encoded
-            }
+            return encoded
         } finally {
             plaintext.fill(0)
         }

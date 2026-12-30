@@ -22,6 +22,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import ru.nios.mess.core.data.MessageEntity
+import ru.nios.mess.core.data.fileInfo
 import ru.nios.mess.core.designsystem.*
 import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.gestures.draggable
@@ -87,6 +88,7 @@ internal fun MessageBubbleItem(
     onQuote: () -> Unit,
     onReply: () -> Unit,
     onReact: (String) -> Unit,
+    onDownload: suspend (MessageEntity, (Float) -> Unit) -> ByteArray,
     modifier: Modifier = Modifier,
 ) {
     val own = ownId == message.senderId
@@ -111,7 +113,15 @@ internal fun MessageBubbleItem(
     val reduced = rememberReducedMotion()
     val scale = animateFloatAsState(if (highlighted && !reduced) 1.025f else 1f,
         motion.fastSpatialSpec(), label = "messageEmphasis")
-    val content = remember(message.text, quoted) { splitReply(message.snippet(), quoted) }
+    val hasMedia = message.hasMediaAttachment()
+    val file = remember(hasMedia, message.attachment, message.mediaUrl, message.msgType, message.isE2ee) {
+        if (hasMedia) message.fileInfo() else null
+    }
+    val sticker = remember(message.msgType, message.attachment) {
+        if (message.msgType == "sticker") message.attachment?.let { ru.nios.mess.core.data.ChatSticker.decode(it) } else null
+    }
+    val body = if (hasMedia || sticker != null) message.text else message.snippet()
+    val content = remember(body, quoted) { splitReply(body, quoted) }
     val fontLarge = LocalDensity.current.fontScale > 1.35f
     val strong = rememberNiosHaptics()
     val scope = rememberCoroutineScope()
@@ -159,10 +169,14 @@ internal fun MessageBubbleItem(
                             Modifier.widthIn(min = 142.dp).fillMaxWidth(),
                             quoteColor, textColor)
                     }
+                    if (sticker != null) StickerImage(sticker, Modifier.size(144.dp))
+                    if (hasMedia) key(ownId, message.chatId, message.id, message.mediaUrl, message.e2eeDecrypted, file) {
+                        AttachmentBubble(message, file, ownId != null, textColor, quoteColor, onActions, onDownload)
+                    }
                     val timeLabel = if (showTime || message.editedAt != null) {
                         if (message.editedAt == null) time else "изм. $time"
                     } else ""
-                    Text(buildAnnotatedString {
+                    if (content.body.isNotBlank()) Text(buildAnnotatedString {
                         append(content.body)
                         if (timeLabel.isNotEmpty() && !fontLarge) {
                             append("  ")
@@ -170,7 +184,7 @@ internal fun MessageBubbleItem(
                                 fontFeatureSettings = "tnum")) { append(timeLabel) }
                         }
                     }, style = MaterialTheme.typography.bodyLarge, color = textColor)
-                    if (fontLarge && timeLabel.isNotEmpty()) {
+                    if ((fontLarge || content.body.isBlank()) && timeLabel.isNotEmpty()) {
                         Text(timeLabel, Modifier.align(Alignment.End), style = MaterialTheme.typography.labelSmall,
                             color = textColor.copy(alpha = .75f))
                     }

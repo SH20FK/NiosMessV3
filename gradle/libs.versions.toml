@@ -22,7 +22,7 @@ coroutines = "1.10.2"
 room = "2.8.5"
 datastore = "1.1.4"
 coil3 = "3.1.0"
-jna = "5.14.0"
+jna = "5.19.1"
 
 junit = "4.13.2"
 

@@ -34,7 +34,7 @@ internal fun UpdateHost() {
         owner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             while (true) {
                 if (!BuildConfig.DEBUG) updater.check()
-                delay(6 * 3600_000L)
+                delay(CHECK_INTERVAL)
             }
         }
     }
@@ -49,10 +49,14 @@ internal fun UpdateHost() {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text("Сейчас установлена версия ${BuildConfig.VERSION_NAME}.")
                 when {
+                    state.checking -> Text("Проверяем GitHub…")
+                    state.installing -> Text("Готовим установку…")
+                    state.cancelling -> Text("Отменяем загрузку…")
                     BuildConfig.DEBUG -> Text("Это отладочная сборка. Обновления доступны в релизной версии.")
                     state.progress != null -> {
                         LinearProgressIndicator(progress = { state.progress / 100f }, modifier = Modifier.fillMaxWidth())
-                        Text("Загрузка · ${state.progress}%")
+                        Text(if (state.progress == 100) "Проверяем APK…" else "Загрузка · ${state.progress}%")
+                        Text("Если выбрать «Позже», загрузка продолжится.", style = MaterialTheme.typography.bodySmall)
                     }
                     state.ready -> Text("Подпись проверена. Подтвердите обновление в Android.")
                     else -> Text("Обновление с GitHub · ${(release.apk.size + 1048575) / 1048576} МБ")
@@ -61,9 +65,19 @@ internal fun UpdateHost() {
             }
         },
         confirmButton = {
-            if (!BuildConfig.DEBUG && !state.busy) Button(onClick = {
-                if (state.ready) updater.install { context.startActivity(it) } else updater.download()
-            }) { Text(if (state.ready) "Установить" else "Скачать") }
+            if (state.progress != null && !state.cancelling) {
+                FilledTonalButton(onClick = updater::cancelDownload) { Text("Отменить") }
+            } else if (!BuildConfig.DEBUG && !state.busy) {
+                Button(onClick = {
+                    if (state.ready) updater.install { context.startActivity(it) } else updater.download()
+                }) {
+                    Text(when {
+                        state.ready -> "Установить"
+                        state.retry -> "Повторить"
+                        else -> "Скачать"
+                    })
+                }
+            }
         },
         dismissButton = { TextButton(updater::dismiss) { Text(if (BuildConfig.DEBUG) "Закрыть" else "Позже") } },
     )
@@ -79,7 +93,10 @@ internal fun UpdateCard() {
             Text("Обновления", style = MaterialTheme.typography.titleMedium)
             Text(when {
                 state.checking -> "Проверяем GitHub…"
+                state.cancelling -> "Отменяем загрузку…"
+                state.installing -> "Готовим установку…"
                 state.ready -> "Готово к установке"
+                state.progress == 100 -> "Проверяем APK…"
                 state.progress != null -> "Загружено ${state.progress}%"
                 state.release != null -> "Доступна версия ${state.release.tag}"
                 else -> state.note ?: "Проверить на GitHub"

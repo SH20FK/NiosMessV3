@@ -47,6 +47,9 @@ import kotlinx.coroutines.withTimeoutOrNull
 @Composable
 fun ChatDetailScreen(
     chat: ChatEntity?,
+    chats: List<ChatEntity>,
+    onEdit: suspend (MessageEntity, String) -> Boolean,
+    onForward: suspend (MessageEntity, Long?) -> Boolean,
     messages: List<MessageEntity>,
     ownUserId: Long?,
     isTyping: Boolean,
@@ -54,7 +57,9 @@ fun ChatDetailScreen(
     showBackButton: Boolean,
     parseReactions: (String) -> Map<String, Int>,
     onBack: () -> Unit,
-    onSendMessage: (String, Long?) -> Unit,
+    onUpload: suspend (Long?, ByteArray, String, String?, String, String, (Float) -> Unit) -> Boolean,
+    onDownload: suspend (MessageEntity, (Float) -> Unit) -> ByteArray,
+    onSendMessage: (String, Long?, (Boolean) -> Unit) -> Unit,
     onNotifyTyping: () -> Unit,
     onDeleteMessage: (Long) -> Unit,
     onReact: (Long, String) -> Unit,
@@ -75,6 +80,9 @@ fun ChatDetailScreen(
     loadEarlier: (suspend (Long) -> Result<Long?>)? = null,
     transfer: KeyTransferRepository? = null,
     onImported: () -> Unit = {},
+    openPerson: (String) -> Unit = {},
+    loadStickers: (suspend () -> Result<List<ru.nios.mess.core.data.StickerPack>>)? = null,
+    onSticker: suspend (Long?, ru.nios.mess.core.data.ChatSticker) -> Boolean = { _, _ -> false },
 ) {
     val draft = remember { androidx.compose.foundation.text.input.TextFieldState(initialDraft?.text.orEmpty()) }
     val reduced = rememberReducedMotion()
@@ -102,11 +110,30 @@ fun ChatDetailScreen(
     }
     DisposableEffect(draft) { onDispose { saveDraft(value()) } }
     androidx.lifecycle.compose.LifecycleEventEffect(androidx.lifecycle.Lifecycle.Event.ON_STOP) { saveDraft(value()) }
+    var showCommunity by remember(chat?.id) { mutableStateOf(false) }
+    var schedule by remember(chat?.id) { mutableStateOf(false) }
+    val posting = rememberPostingAccess(chat, ownUserId)
+    LaunchedEffect(posting.allowed) { if (!posting.allowed) schedule = false }
     var showTransfer by remember { mutableStateOf(false) }
     var earlierFailed by remember { mutableStateOf(false) }
     var loadingEarlier by remember { mutableStateOf(false) }
     var exhausted by remember(history) { mutableStateOf(false) }
     var retryPage by remember { mutableIntStateOf(0) }
+    // A reconnect only guarantees a fresh head. Reconcile cached pages as the reader
+    // reaches them so edits and removals during a long offline period become visible.
+    LaunchedEffect(history, chat?.id) {
+        if (loadEarlier == null || history != HistoryState.READY || chat == null) return@LaunchedEffect
+        val verified = mutableSetOf<Long>()
+        snapshotFlow {
+            val item = list.layoutInfo.visibleItemsInfo.lastOrNull { it.key is Long }
+            val index = item?.index?.minus(queueSize) ?: -1
+            if (index < 60) null else current.getOrNull((index / 60) * 60 - 1)?.id
+        }.collectLatest { before ->
+            if (before == null || before in verified) return@collectLatest
+            kotlinx.coroutines.delay(240)
+            if (loadEarlier(before).isSuccess) verified += before
+        }
+    }
     val oldest = messages.lastOrNull()?.id
     LaunchedEffect(history, oldest, retryPage, jump) {
         if (loadEarlier == null || oldest == null || exhausted || jump != null || history != HistoryState.READY) return@LaunchedEffect
@@ -202,7 +229,13 @@ fun ChatDetailScreen(
                     } else {
                         ShapeMorphAvatar(chat?.name ?: "Чат", chat?.avatarUrl, chat?.kind ?: NiosEntityKind.DIRECT,
                             size = 42.dp, isOnline = chat?.isOnline == true)
-                        Column(Modifier.weight(1f).padding(horizontal = 10.dp)) {
+                        val person = chat?.takeIf { it.chatType == "direct" && !it.isSaved && !it.isSecret }
+                            ?.username?.takeIf(String::isNotBlank)
+                        val community = chat?.chatType in setOf("group", "channel")
+                        Column(Modifier.weight(1f).heightIn(min = 48.dp)
+                            .clickable(enabled = person != null || community, onClickLabel = "Открыть профиль") {
+                                if (community) showCommunity = true else person?.let(openPerson)
+                            }.padding(horizontal = 10.dp), verticalArrangement = Arrangement.Center) {
                             Text(chat?.name ?: "Чат", style = MaterialTheme.typography.titleMediumEmphasized,
                                 maxLines = 1, overflow = TextOverflow.Ellipsis)
                             Text(when {
@@ -270,7 +303,7 @@ fun ChatDetailScreen(
                                     if (item.replyTo != null) ReplyStrip(original, ownUserId, parts.excerpt,
                                         { jump = item.replyTo }, Modifier.width(IntrinsicSize.Max),
                                         colors.onPrimaryContainer, colors.onPrimaryContainer)
-                                    Text(parts.body)
+                                    Text(parts.body.ifBlank { if (item.sticker != null) "Стикер" else if (item.attachment != null) "Вложение" else "" })
                                     Text(if (item.failed) "Нет подтверждения" else "Отправляется…",
                                         style = MaterialTheme.typography.labelSmall)
                                 }
@@ -278,7 +311,9 @@ fun ChatDetailScreen(
                             if (item.failed) Surface(shape = CircleShape, color = colors.surface) {
                                 Row {
                                     TextButton({ onDiscard(item) }) { Text("Убрать") }
-                                    TextButton({ onRetry(item) }) { Text("Повторить") }
+                                    TextButton({
+                                        scope.launch { if (posting.verify()) onRetry(item) }
+                                    }, enabled = posting.allowed) { Text("Повторить") }
                                 }
                             }
                         }
@@ -307,6 +342,7 @@ fun ChatDetailScreen(
                                 time = time.label, showTime = !below || time.label != after.label,
                                 highlighted = highlight == msg.id || (searching && results.getOrNull(selection)?.id == msg.id),
                                 reactions = remember(msg.reactionsJson) { parseReactions(msg.reactionsJson) },
+                                onDownload = onDownload,
                                 onActions = { actions = msg.id }, onQuote = { jump = msg.replyToId },
                                 onReply = { startReply(msg, null) }, onReact = { onReact(msg.id, it) },
                                 modifier = Modifier.padding(top = if (above || first) 0.dp else 7.dp))
@@ -329,18 +365,76 @@ fun ChatDetailScreen(
                     }
                 }
             }
-            if (!searching) ChatComposer(draft, ownUserId, source, excerpt.takeIf { source != null },
-                ::stopReply, { jump = replyId }, onNotifyTyping) { body ->
-                onSendMessage(body, source?.id)
-                stopReply()
-                latest()
+            if (chat?.isSecret == true && !searching) {
+                Text("Для отправки в секретный чат откройте его на исходном устройстве.",
+                    modifier = Modifier.navigationBarsPadding().padding(16.dp),
+                    style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
+            } else if (!searching && !posting.allowed) {
+                PostingNotice(posting)
+            } else if (!searching) ChatComposer(draft, ownUserId, source, excerpt.takeIf { source != null },
+                ::stopReply, { jump = replyId }, onNotifyTyping,
+                loadStickers = loadStickers,
+                onSticker = { sticker ->
+                    val original = replyId
+                    (posting.verify() && onSticker(source?.id, sticker)).also { queued ->
+                        if (queued) {
+                            if (original == replyId) stopReply()
+                            latest()
+                        }
+                    }
+                },
+                onSchedule = { scope.launch { if (posting.verify()) schedule = true } },
+                onUpload = { bytes, name, mime, kind, caption, progress ->
+                    posting.verify() &&
+                        onUpload(source?.id, bytes, name, mime, kind, caption, progress).also { if (it) latest() }
+                }) { body, complete ->
+                val selected = replyId
+                saveDraft(value())
+                scope.launch {
+                    if (!posting.verify()) {
+                        complete(false)
+                        return@launch
+                    }
+                    onSendMessage(body, source?.id) { saved ->
+                        complete(saved)
+                        if (saved && replyId == selected) {
+                            stopReply()
+                            latest()
+                        }
+                    }
+                }
             } else Spacer(Modifier.navigationBarsPadding())
+        }
+    }
+    if (showCommunity && chat != null) {
+        ru.nios.mess.ui.groups.CommunitySheet(chat, close = { showCommunity = false }) {
+            showCommunity = false
+            onBack()
+        }
+    }
+    if (schedule && posting.allowed && chat != null && !chat.isSecret && ownUserId != null) {
+        val original = remember(chat.id) { value() }
+        ScheduleSheet(chat.id, ownUserId, original, { schedule = false }) {
+            if (value() == original) {
+                draft.edit { replace(0, length, "") }
+                stopReply()
+                saveDraft(ChatDraft(""))
+            }
+            schedule = false
         }
     }
     BackHandler(searching) { closeSearch() }
     actions?.let(byId::get)?.let { message ->
+        val rights = postingViewModel()
         MessageActions(message, ownUserId, { actions = null },
-            { startReply(message, it) }, { onReact(message.id, it) }, { onDeleteMessage(message.id) })
+            { startReply(message, it) }, { onReact(message.id, it) }, { onDeleteMessage(message.id) },
+            chats = chats, secret = chat?.isSecret != false,
+            onEdit = { text -> onEdit(message, text) }, onForward = { target ->
+                val destination = chats.firstOrNull { it.id == target }
+                val allowed = target == null || (destination != null && ownUserId != null &&
+                    rights.canForward(destination, ownUserId))
+                allowed && onForward(message, target)
+            })
     }
 
     if (showTransfer && transfer != null) KeyTransferDialog(transfer, { showTransfer = false }, onImported)

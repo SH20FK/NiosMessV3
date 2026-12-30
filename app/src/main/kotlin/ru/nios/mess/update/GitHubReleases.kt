@@ -1,11 +1,15 @@
 package ru.nios.mess.update
 
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.job
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import okhttp3.Call
 import okhttp3.HttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Response
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
@@ -52,9 +56,13 @@ internal data class GithubRelease(
 
 internal data class Update(val tag: String, val code: Int, val apk: ReleaseAsset)
 
-internal class GitHubReleases {
-    private val http = OkHttpClient.Builder().followRedirects(false)
-        .connectTimeout(12, TimeUnit.SECONDS).readTimeout(40, TimeUnit.SECONDS).build()
+internal class GitHubReleases(
+    private val http: OkHttpClient = OkHttpClient.Builder().followRedirects(false)
+        .connectTimeout(12, TimeUnit.SECONDS).readTimeout(40, TimeUnit.SECONDS).build(),
+) {
+    init {
+        require(!http.followRedirects)
+    }
     private val json = Json { ignoreUnknownKeys = true }
 
     fun latest(installed: Int): Update? {
@@ -73,7 +81,7 @@ internal class GitHubReleases {
         var request = Request.Builder().url(update.apk.browser_download_url).build()
         repeat(5) {
             require(allowed(request.url))
-            http.newCall(request).execute().use { response ->
+            http.newCall(request).useResponse { response ->
                 if (response.isRedirect) {
                     val target = request.url.resolve(checkNotNull(response.header("Location")))
                     request = Request.Builder().url(checkNotNull(target)).build()
@@ -95,6 +103,18 @@ internal class GitHubReleases {
         url.username.isEmpty() && url.password.isEmpty()
 }
 
+private suspend inline fun Call.useResponse(block: (Response) -> Unit) {
+    coroutineContext.ensureActive()
+    // A child without work completes immediately on cancellation, including during blocking reads.
+    val connection = Job(coroutineContext.job)
+    connection.invokeOnCompletion { if (it != null) cancel() }
+    try {
+        execute().use(block)
+    } finally {
+        connection.complete()
+    }
+}
+
 internal suspend fun copyVerified(
     asset: ReleaseAsset, input: InputStream, output: OutputStream?, progress: (Int) -> Unit,
 ) {
@@ -106,6 +126,7 @@ internal suspend fun copyVerified(
     while (true) {
         coroutineContext.ensureActive()
         val count = input.read(buffer)
+        coroutineContext.ensureActive()
         if (count < 0) break
         total += count
         require(total <= asset.size)

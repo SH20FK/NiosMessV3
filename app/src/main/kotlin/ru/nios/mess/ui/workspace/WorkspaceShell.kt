@@ -96,6 +96,8 @@ data object AppearanceKey : NavKey
 @Composable
 fun WorkspaceShell(
     viewModel: WorkspaceViewModel,
+    incoming: android.content.Intent?,
+    consumed: () -> Unit,
     appearance: AppearanceSettings,
     onSetPalette: (Palette) -> Unit,
     onSetThemeMode: (ThemeMode) -> Unit,
@@ -132,6 +134,14 @@ fun WorkspaceShell(
 
     val activeKey = backStack.lastOrNull()
     val selectedChatId = (activeKey as? ChatDetailKey)?.chatId
+    val accessLost by viewModel.accessLost.collectAsStateWithLifecycle()
+    LaunchedEffect(accessLost, selectedChatId) {
+        if (selectedChatId != null && selectedChatId in accessLost) {
+            backStack.removeLastOrNull()
+            if (backStack.isEmpty()) backStack.add(ChatsKey)
+            scope.launch { snackbarHostState.showSnackbar("У вас больше нет доступа к чату") }
+        }
+    }
     val showDock = activeKey is ChatsKey || activeKey is SearchKey || activeKey is ProfileKey || activeKey is SettingsKey
 
     LaunchedEffect(error) {
@@ -157,9 +167,76 @@ fun WorkspaceShell(
         }
     }
 
-    fun pick() {
+    var person by remember(currentUserId) { androidx.compose.runtime.mutableStateOf<String?>(null) }
+    person?.let { name ->
+        ru.nios.mess.ui.people.PersonSheet(name, close = { person = null }) { username ->
+            person = null
+            val existing = chats.firstOrNull {
+                it.chatType == "direct" && !it.isSecret && it.username?.equals(username, ignoreCase = true) == true
+            }
+            if (existing != null) {
+                if (selectedChatId != existing.id) openChat(existing.id)
+            } else viewModel.openDirect(username, { openChat(it) }) { msg ->
+                scope.launch { snackbarHostState.showSnackbar(msg) }
+            }
+        }
+    }
+
+    var composeOpen by androidx.compose.runtime.saveable.rememberSaveable(currentUserId) { androidx.compose.runtime.mutableStateOf(false) }
+    var invite by remember(currentUserId) { androidx.compose.runtime.mutableStateOf<String?>(null) }
+    fun search() {
         viewModel.onSearchQueryChange("")
         switchTopLevel(SearchKey)
+    }
+    fun pick() {
+        invite = null
+        composeOpen = true
+    }
+    if (composeOpen) ru.nios.mess.ui.groups.NewConversationSheet(
+        onDirect = { composeOpen = false; search() },
+        onCreated = { id ->
+            composeOpen = false
+            switchTopLevel(ChatsKey)
+            openChat(id)
+        },
+        close = { composeOpen = false },
+        invite = invite,
+    )
+
+    currentUserId?.let { owner ->
+        MigrationPrompt(viewModel, me, owner,
+            connectionState == ru.nios.mess.core.network.WsConnectionState.Connected, activeKey is SettingsKey)
+        androidx.lifecycle.compose.LifecycleResumeEffect(owner, selectedChatId) {
+            viewModel.push.refreshPermission()
+            viewModel.push.visibleChat(owner, selectedChatId)
+            onPauseOrDispose { viewModel.push.visibleChat(owner, null) }
+        }
+        LaunchedEffect(incoming, owner, connectionState) {
+            val intent = incoming ?: return@LaunchedEffect
+            if (connectionState != ru.nios.mess.core.network.WsConnectionState.Connected) return@LaunchedEffect
+            val push = viewModel.push.consumeRoute(intent, owner)
+            val link = if (push != null) ru.nios.mess.ui.chats.ChatLink.Message(push.chatId, push.messageId)
+                else if (intent.action == android.content.Intent.ACTION_VIEW) {
+                    intent.dataString?.let { ru.nios.mess.ui.chats.parseChatLink(it) }
+                } else null
+            when (link) {
+                is ru.nios.mess.ui.chats.ChatLink.Message -> {
+                    if (viewModel.canOpenChat(link.chatId, owner)) {
+                        switchTopLevel(ChatsKey)
+                        openChat(link.chatId, link.messageId)
+                    } else scope.launch { snackbarHostState.showSnackbar("Чат недоступен") }
+                }
+                is ru.nios.mess.ui.chats.ChatLink.Invite -> {
+                    invite = link.slug
+                    composeOpen = true
+                }
+                is ru.nios.mess.ui.chats.ChatLink.User -> {
+                    person = link.name
+                }
+                null -> Unit
+            }
+            consumed()
+        }
     }
 
     fun saved() {
@@ -266,7 +343,9 @@ fun WorkspaceShell(
                         ) {
                             val drafts by viewModel.drafts.collectAsStateWithLifecycle()
                             ChatListScreen(
+                                owner = currentUserId,
                                 drafts = drafts,
+                                onBulk = viewModel::bulk,
                                 onToggleMute = viewModel::toggleMute,
                                 chats = chats,
                                 connectionState = connectionState,
@@ -280,6 +359,7 @@ fun WorkspaceShell(
                                 onToggleArchive = viewModel::toggleArchive,
                                 onRefresh = viewModel::refreshChats,
                                 onNewChatClick = ::pick,
+                                onSearch = ::search,
                             )
                         }
 
@@ -289,6 +369,7 @@ fun WorkspaceShell(
                             val chat by remember(key.chatId, viewModel) { viewModel.observeChat(key.chatId) }.collectAsStateWithLifecycle(initialValue = null)
                             val messages by remember(key.chatId, viewModel) { viewModel.observeMessages(key.chatId) }.collectAsStateWithLifecycle(initialValue = emptyList())
                             val typingUsers = typingByChat[key.chatId].orEmpty()
+                            val drafts by viewModel.drafts.collectAsStateWithLifecycle()
                             val isTyping = typingUsers.any { it != currentUserId }
 
                             val pending by viewModel.pending.collectAsStateWithLifecycle()
@@ -298,20 +379,32 @@ fun WorkspaceShell(
                             }
 
                             if (currentUserId != null) ChatDetailScreen(
-                                initialDraft = viewModel.drafts.value[key.chatId],
+                                initialDraft = drafts[key.chatId],
                                 onDraft = { viewModel.saveDraft(key.chatId, it) },
                                 loadEarlier = { viewModel.loadEarlier(key.chatId, it) },
                                 transfer = viewModel.keyTransfer,
                                 onImported = { viewModel.refreshChats(); viewModel.openChat(key.chatId) },
                                 chat = chat,
+                                openPerson = { person = it },
+                                loadStickers = viewModel::loadStickers,
+                                onSticker = { reply, sticker -> viewModel.sendSticker(key.chatId, reply, sticker) },
+                                chats = chats,
+                                onEdit = viewModel::edit,
+                                onForward = viewModel::forward,
                                 messages = messages,
                                 ownUserId = currentUserId,
                                 isTyping = isTyping,
                                 securityInfo = chatSecurity,
                                 showBackButton = !split && backStack.size > 1,
                                 parseReactions = viewModel::parseReactions,
-                                onBack = { backStack.removeLastOrNull() },
-                                onSendMessage = { text, replyId -> viewModel.sendMessage(key.chatId, text, replyId) },
+                                onBack = {
+                                    if (backStack.size > 1 && backStack.lastOrNull() == key) backStack.removeLastOrNull()
+                                },
+                                onUpload = { reply, bytes, name, mime, kind, caption, progress ->
+                                    viewModel.upload(key.chatId, reply, bytes, name, mime, kind, caption, progress)
+                                },
+                                onDownload = viewModel::download,
+                                onSendMessage = { text, replyId, queued -> viewModel.sendMessage(key.chatId, text, replyId, queued) },
                                 pending = pending.filter { it.chatId == key.chatId },
                                 onRetry = viewModel::retry,
                                 onDiscard = viewModel::discard,
@@ -333,11 +426,7 @@ fun WorkspaceShell(
                             val failed by viewModel.searchFailed.collectAsStateWithLifecycle()
                             SearchScreen(searchQuery, searchResults, chats, isSearching, failed,
                                 viewModel::onSearchQueryChange,
-                                onUserClick = { username ->
-                                    viewModel.openDirect(username, { if (backStack.lastOrNull() == SearchKey) openChat(it) }) { msg ->
-                                        scope.launch { snackbarHostState.showSnackbar(msg) }
-                                    }
-                                },
+                                onUserClick = { person = it },
                                 onOpen = ::openChat,
                                 onSaved = ::saved,
                             )
@@ -356,9 +445,17 @@ fun WorkspaceShell(
                                 viewModel::loadSettings, { backStack.add(AppearanceKey) },
                                 viewModel::kickSession, { viewModel.logout(onLoggedOut) },
                                 keyTransfer = {
+                                    currentUserId?.let { account ->
+                                        ru.nios.mess.ui.lock.LockSettings(account)
+                                        ru.nios.mess.ui.profile.NotificationCard(viewModel.push, account)
+                                        ru.nios.mess.ui.support.HelpCard()
+                                    }
                                     ru.nios.mess.ui.keys.TransferCard(viewModel.keyTransfer) {
                                         viewModel.loadSettings()
                                         viewModel.refreshChats()
+                                    }
+                                    currentUserId?.let { account ->
+                                        ru.nios.mess.ui.keys.DraftTransferCard(account, chats, viewModel)
                                     }
                                 })
                         }

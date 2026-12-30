@@ -1,10 +1,14 @@
 plugins {
     alias(libs.plugins.android.application)
+    id("com.google.gms.google-services") version "4.4.4" apply false
     alias(libs.plugins.kotlin.compose)
     alias(libs.plugins.kotlin.serialization)
     alias(libs.plugins.google.devtools.ksp)
     alias(libs.plugins.hilt.android)
 }
+
+// Allow local development without Firebase. Only a client registered for this package is valid.
+if (file("google-services.json").isFile) apply(plugin = "com.google.gms.google-services")
 
 android {
     namespace = "ru.nios.mess"
@@ -55,6 +59,8 @@ dependencies {
     implementation(project(":core:network"))
     implementation(project(":core:data"))
 
+    implementation(platform("com.google.firebase:firebase-bom:35.2.0"))
+    implementation("com.google.firebase:firebase-messaging")
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.activity.compose)
     implementation(libs.androidx.lifecycle.runtime.ktx)

@@ -40,12 +40,14 @@ enum class HistoryState { LOADING, READY, FAILED }
 @HiltViewModel
 class WorkspaceViewModel @Inject constructor(
     private val repository: MessengerRepository,
+    val push: ru.nios.mess.notifications.PushController,
     val keyTransfer: ru.nios.mess.core.data.KeyTransferRepository,
 ) : ViewModel() {
 
     val chats: StateFlow<List<ChatEntity>> = repository.observeChats()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
+    val accessLost = repository.accessLost
     val connectionState: StateFlow<WsConnectionState> = repository.connectionState
 
     val typingByChat: StateFlow<Map<Long, Set<Long>>> = repository.typingByChat
@@ -76,6 +78,26 @@ class WorkspaceViewModel @Inject constructor(
     private val storage = Mutex()
     private val _drafts = MutableStateFlow<Map<Long, ChatDraft>>(emptyMap())
     val drafts = _drafts.asStateFlow()
+
+    internal val draftExchange get() = repository.draftExchange
+
+    internal suspend fun importDrafts(
+        account: Long,
+        expected: Map<Long, ChatDraft>,
+        imported: Map<Long, String>,
+    ) = storage.withLock {
+        check(imported.isNotEmpty() && owner == account)
+        val allowed = chats.value.filterNot { it.isSecret }.mapTo(hashSetOf()) { it.id }
+        val before = _drafts.value
+        check(imported.all { (id, text) -> id in allowed && before[id] == expected[id] && text.isNotBlank() })
+        val next = before + imported.mapValues { ChatDraft(it.value) }
+        repository.saveDrafts(account, next)
+        check(owner == account)
+        _drafts.update { latest ->
+            latest + next.filterKeys { it in imported && latest[it] == before[it] }
+        }
+        check(imported.keys.all { _drafts.value[it] == next[it] })
+    }
 
     fun saveDraft(chatId: Long, value: ChatDraft) {
         val account = owner ?: return
@@ -150,6 +172,7 @@ class WorkspaceViewModel @Inject constructor(
             repository.connectionState.collect { st ->
                 if (st == WsConnectionState.Connected) {
                     bindAccount()
+                    loadProfile()
                     _deviceFingerprint.value = repository.getDeviceKeyFingerprint()
                 }
             }
@@ -169,6 +192,9 @@ class WorkspaceViewModel @Inject constructor(
             _isRefreshing.value = false
         }
     }
+
+    suspend fun canOpenChat(chatId: Long, expected: Long): Boolean =
+        expected == owner && repository.hasAccess(chatId, expected) && expected == owner
 
     fun observeChat(chatId: Long) = repository.observeChat(chatId)
     fun observeMessages(chatId: Long) = repository.observeMessages(chatId)
@@ -219,11 +245,81 @@ class WorkspaceViewModel @Inject constructor(
     private val queues = mutableMapOf<Long, Mutex>()
     private val sends = mutableSetOf<Job>()
 
-    fun sendMessage(chatId: Long, text: String, replyToId: Long?) {
-        if (text.isBlank()) return
+    fun sendMessage(chatId: Long, text: String, replyToId: Long?, queued: (Boolean) -> Unit = {}) {
+        val account = owner
+        if (account == null || text.isBlank()) return queued(false)
         val message = PendingMessage(chatId, text.trim(), replyToId)
-        _pending.update { listOf(message) + it }
-        dispatch(message)
+        enqueue(message, account, consumeDraft = true, queued = queued)
+    }
+
+    suspend fun loadStickers() = repository.savedStickers(checkNotNull(owner))
+
+    suspend fun sendSticker(chatId: Long, reply: Long?, sticker: ru.nios.mess.core.data.ChatSticker): Boolean {
+        val account = owner ?: return false
+        if (chats.value.none { it.id == chatId && !it.isSecret }) return false
+        val queued = kotlinx.coroutines.CompletableDeferred<Boolean>()
+        enqueue(PendingMessage(chatId, "", reply, sticker = sticker.encode().toString()), account) { queued.complete(it) }
+        return queued.await()
+    }
+
+    suspend fun upload(chatId: Long, reply: Long?, bytes: ByteArray, name: String, mime: String?, kind: String,
+                       caption: String, progress: (Float) -> Unit): Boolean {
+        val account = owner ?: return false
+        val file = repository.prepareFile(chatId, bytes, name, mime, kind, progress).getOrElse { return false }
+        if (owner != account) return false
+        val sent = kotlinx.coroutines.CompletableDeferred<Boolean>()
+        enqueue(PendingMessage(chatId, caption, reply, attachment = file), account) { sent.complete(it) }
+        return sent.await()
+    }
+
+    suspend fun edit(message: ru.nios.mess.core.data.MessageEntity, text: String): Boolean =
+        repository.sendTextMessage(message.chatId, text, message.replyToId, editing = message).isSuccess
+
+    suspend fun forward(message: ru.nios.mess.core.data.MessageEntity, destination: Long?): Boolean {
+        val account = owner ?: return false
+        if (message.isDeleted || message.mediaUrl != null || message.msgType != "text" || message.text.isBlank() ||
+            message.isE2ee && !message.e2eeDecrypted || chats.value.none { it.id == message.chatId && !it.isSecret }) return false
+        val target = destination ?: chats.value.firstOrNull { it.isSaved }?.id
+            ?: repository.openSavedMessages().getOrNull() ?: return false
+        if (account != owner || destination != null && chats.value.none { it.id == target && !it.isSecret }) return false
+        val queued = kotlinx.coroutines.CompletableDeferred<Boolean>()
+        enqueue(PendingMessage(target, message.text, null), account) { queued.complete(it) }
+        return queued.await()
+    }
+
+    suspend fun download(message: ru.nios.mess.core.data.MessageEntity, progress: (Float) -> Unit) =
+        repository.downloadFile(message, progress)
+
+    private fun enqueue(message: PendingMessage, account: Long, consumeDraft: Boolean = false, queued: (Boolean) -> Unit) {
+        val job = viewModelScope.launch {
+            val stored = storage.withLock {
+                if (owner != account) return@withLock false
+                try {
+                    val draft = _drafts.value[message.chatId]
+                    val matches = consumeDraft && draft != null && draft.replyId == message.replyTo &&
+                        withExcerpt(draft.text.trim(), draft.excerpt) == message.text
+                    val remaining = if (matches) _drafts.value - message.chatId else null
+                    repository.saveOutbox(account, listOf(message) + pending.value, remaining)
+                    if (matches && _drafts.value[message.chatId] == draft) {
+                        _drafts.update { it - message.chatId }
+                    }
+                    _pending.update { listOf(message) + it }
+                    true
+                } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                catch (_: Exception) {
+                    _error.value = "Не удалось записать сообщение. Текст остался в поле ввода."
+                    false
+                }
+            }
+            queued(stored)
+            if (stored) dispatch(message)
+        }
+        track(job)
+    }
+
+    private fun track(job: Job) {
+        sends.add(job)
+        job.invokeOnCompletion { sends.remove(job) }
     }
 
     fun retry(message: PendingMessage) {
@@ -244,18 +340,33 @@ class WorkspaceViewModel @Inject constructor(
         val lock = queues.getOrPut(message.chatId) { Mutex() }
         val job = viewModelScope.launch {
             lock.withLock {
-                val sent = persist() && withContext(Dispatchers.IO) {
-                    repository.sendTextMessage(message.chatId, message.text, message.replyTo).isSuccess
+                if (message.sealedPacket != null && !persist()) {
+                    _pending.update { list -> list.map { if (it.id == message.id) it.copy(failed = true) else it } }
+                    return@withLock
+                }
+                val result = repository.sendTextMessage(message.chatId, message.text, message.replyTo, message) { packet ->
+                    // Persist the signed envelope before the first byte can reach the server.
+                    // An explicit retry reuses it even if the previous response was lost.
+                    withContext(Dispatchers.Main.immediate) {
+                        _pending.update { list ->
+                            list.map { if (it.id == message.id) it.copy(sealedPacket = packet) else it }
+                        }
+                        check(persist()) { "Не удалось сохранить сообщение" }
+                    }
                 }
                 _pending.update { items ->
-                    if (sent) items - message
+                    if (result.isSuccess) items.filterNot { it.id == message.id }
                     else items.map { if (it.id == message.id) it.copy(failed = true) else it }
                 }
-                if (sent) persist()
+                if (result.isSuccess) persist()
+                else _error.value = when (val reason = result.exceptionOrNull()?.message) {
+                    "Ключи изменились. Проверьте историю перед повторной отправкой.",
+                    "Восстановите ключи переписки в настройках." -> reason
+                    else -> "Нет подтверждения отправки. Сообщение сохранено в очереди."
+                }
             }
         }
-        sends.add(job)
-        job.invokeOnCompletion { sends.remove(job) }
+        track(job)
     }
 
     fun notifyTyping(chatId: Long) {
@@ -273,6 +384,22 @@ class WorkspaceViewModel @Inject constructor(
         viewModelScope.launch {
             repository.react(chatId, messageId, emoji)
                 .onFailure { _error.value = "Не удалось изменить реакцию" }
+        }
+    }
+
+    fun bulk(chosen: List<ChatEntity>, action: ChatBulkAction, enabled: Boolean) {
+        val ids = chosen.filterNot { it.isSaved }.map { it.id }.distinct()
+        if (ids.size !in 1..100) {
+            _error.value = "Выберите до 100 чатов"
+            return
+        }
+        viewModelScope.launch {
+            repository.setChatStates(ids,
+                pinned = enabled.takeIf { action == ChatBulkAction.PIN },
+                muted = enabled.takeIf { action == ChatBulkAction.MUTE },
+                archived = enabled.takeIf { action == ChatBulkAction.ARCHIVE },
+                unread = enabled.takeIf { action == ChatBulkAction.UNREAD },
+            ).onFailure { _error.value = "Не удалось изменить выбранные чаты" }
         }
     }
 
@@ -348,16 +475,36 @@ class WorkspaceViewModel @Inject constructor(
         }
     }
 
+    suspend fun cancelDeletion(): Boolean {
+        val user = owner ?: return false
+        if (_me.value?.pendingDeletion != true) return false
+        val updated = repository.cancelAccountDeletion().getOrNull() ?: return false
+        if (owner != user || updated.id != user) return false
+        _me.value = updated
+        return true
+    }
+
+    private fun mergeProfile(profile: WsUserSummaryDto) {
+        _me.update { previous ->
+            if (previous != null && previous.id == profile.id) previous.copy(
+                username = profile.username.ifBlank { previous.username },
+                displayName = profile.displayName.ifBlank { previous.displayName },
+                bio = profile.bio, avatarUrl = profile.avatarUrl ?: previous.avatarUrl,
+            ) else previous
+        }
+        loadProfile()
+    }
+
     fun editProfile(name: String, bio: String, complete: (Boolean) -> Unit) {
         viewModelScope.launch {
-            val result = repository.updateProfile(name, bio).onSuccess { _me.value = it }
+            val result = repository.updateProfile(name, bio).onSuccess(::mergeProfile)
             complete(result.isSuccess)
         }
     }
 
     fun renameUser(username: String, complete: (String?) -> Unit) {
         viewModelScope.launch {
-            val result = repository.renameUser(username).onSuccess { _me.value = it }
+            val result = repository.renameUser(username).onSuccess(::mergeProfile)
             complete(result.exceptionOrNull()?.let { error ->
                 if (error.message?.contains("Username taken", ignoreCase = true) == true)
                     "Это имя уже занято" else "Не удалось изменить имя пользователя. Попробуйте ещё раз."
@@ -402,6 +549,7 @@ class WorkspaceViewModel @Inject constructor(
             _me.value = null
             _sessions.value = null
             onSearchQueryChange("")
+            kotlinx.coroutines.withTimeoutOrNull(2500L) { runCatching { push.logout() } }
             repository.logout()
             onLoggedOut()
         }

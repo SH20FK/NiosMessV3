@@ -82,6 +82,7 @@ class MainActivity : ComponentActivity() {
         }
 
         setContent {
+            val motionAllowed = rememberMotionAllowed()
             val appearance by appearanceStore.settings.collectAsStateWithLifecycle(
                 initialValue = AppearanceSettings(),
             )
@@ -93,7 +94,7 @@ class MainActivity : ComponentActivity() {
                 ThemeMode.DARK -> true
             }
 
-            androidx.compose.runtime.SideEffect {
+            androidx.compose.runtime.SideEffect(darkTheme) {
                 androidx.core.view.WindowCompat.getInsetsController(window, window.decorView).apply {
                     isAppearanceLightStatusBars = !darkTheme
                     isAppearanceLightNavigationBars = !darkTheme
@@ -124,11 +125,18 @@ class MainActivity : ComponentActivity() {
 
             NiosTheme(
                 darkTheme = darkTheme,
+                animateMesh = appearance.animateMesh && motionAllowed,
                 dynamicColor = appearance.dynamicColor,
                 palette = ru.nios.mess.core.designsystem.Palette.from(appearance.palette),
                 amoledBlack = appearance.amoledBlack,
             ) {
-                Crossfade(rootState, animationSpec = MaterialTheme.motionScheme.slowEffectsSpec(), label = "session") { screen ->
+                ru.nios.mess.update.UpdateHost()
+                Crossfade(
+                    rootState,
+                    modifier = Modifier.adaptiveScrollRefresh(window, motionAllowed),
+                    animationSpec = MaterialTheme.motionScheme.slowEffectsSpec(),
+                    label = "session",
+                ) { screen ->
                     when (screen) {
                         AppRootState.LOADING -> {
                             Box(
@@ -163,6 +171,9 @@ class MainActivity : ComponentActivity() {
                                 },
                                 onSetAmoledBlack = { enabled ->
                                     scope.launch { appearanceStore.setAmoledBlack(enabled) }
+                                },
+                                onMeshMotion = { enabled ->
+                                    scope.launch { appearanceStore.setMeshMotion(enabled) }
                                 },
                                 onLoggedOut = { rootState = AppRootState.AUTH },
                             )

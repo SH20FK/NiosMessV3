@@ -22,17 +22,14 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.decodeFromJsonElement
-import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
-import kotlinx.serialization.json.putJsonArray
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -40,11 +37,13 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import ru.nios.mess.core.crypto.AndroidKeyStoreVault
 import ru.nios.mess.core.crypto.NiosCryptoEngine
+import ru.nios.mess.core.crypto.OrdinaryBackup
 import ru.nios.mess.core.crypto.StoredIdentityKeys
 import ru.nios.mess.core.crypto.StoredSession
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 class WsActionException(val action: String, override val message: String) : Exception(message)
 
@@ -79,8 +78,10 @@ class NiosWsClient(
     @Volatile
     private var clientWsPrivateB64: String? = null
 
-    @Volatile
-    private var activeSession: StoredSession? = null
+    private val sessionRef = AtomicReference<StoredSession?>(null)
+    private var activeSession: StoredSession?
+        get() = sessionRef.get()
+        set(value) = sessionRef.set(value)
 
     val accountId: Long? get() = activeSession?.userId
 
@@ -314,8 +315,10 @@ class NiosWsClient(
             result.isFailure -> handleDisconnect()
             else -> {
                 val me = result.getOrNull() as? JsonObject
+                val accountId = me?.get("id")?.jsonPrimitive?.longOrNull ?: session.userId
+                check(accountId == session.userId)
                 val updated = session.copy(
-                    userId = me?.get("id")?.jsonPrimitive?.longOrNull ?: session.userId,
+                    userId = accountId,
                     username = me?.get("username")?.jsonPrimitive?.contentOrNull ?: session.username,
                     displayName = me?.get("display_name")?.jsonPrimitive?.contentOrNull ?: session.displayName,
                 )
@@ -342,69 +345,58 @@ class NiosWsClient(
         _connectionState.value = WsConnectionState.AuthRequired("Сессия истекла. Войдите снова.")
     }
 
+    /** A local session may be unlocked later by the owner from a previously enrolled phone. */
+    suspend fun installIdentity(expected: StoredSession, identity: StoredIdentityKeys) {
+        check(expected === activeSession)
+        val updated = vault.updateIdentity(expected, identity)
+        check(sessionRef.compareAndSet(expected, updated))
+    }
+
     private suspend fun ensureDeviceKeysAndE2ee() {
-        val session = getCurrentSession() ?: return
+        val session = activeSession ?: return
         val userId = session.userId ?: return
-
-        var identity = session.identity
-        if (identity == null) {
-            val mat = NiosCryptoEngine.newIdentity(userId)
-            identity = StoredIdentityKeys(
-                epoch = mat.epoch,
-                dhPrivateB64 = mat.dhPrivateB64,
-                dhPublicB64 = mat.dhPublicB64,
-                edSeedB64 = mat.edSeedB64,
-                edPublicB64 = mat.edPublicB64,
-                backupKeyB64 = mat.backupKeyB64,
-                backupB64 = mat.backupB64,
-                registerSignatureB64 = mat.registerSignatureB64,
-                registeredOnServer = false,
-            )
-            val updated = session.copy(identity = identity)
-            activeSession = updated
-            vault.saveSession(updated)
-        }
-
-        // Publish device public key & capabilities
-        sendRawRequest(
-            action = "set_public_key",
-            payload = buildJsonObject {
-                put("public_key", identity.dhPublicB64)
-                put("secret_protocol_version", 2)
-                putJsonArray("stream_protocol_versions") { add(JsonPrimitive(1)) }
-            },
-            includeToken = true,
-        )
-
-        // Check / register ordinary_e2ee identity
-        val statusRes = sendRawRequest(
+        val status = sendRawRequest(
             action = "ordinary_e2ee",
             payload = buildJsonObject { put("op", "status") },
             includeToken = true,
-        )
-        val status = statusRes.getOrNull()?.let {
-            runCatching { json.decodeFromJsonElement<OrdinaryE2eeStatusDto>(it) }.getOrNull()
-        }
-        if (status?.identity == null && !identity.registeredOnServer) {
-            val regRes = sendRawRequest(
-                action = "ordinary_e2ee",
-                payload = buildJsonObject {
-                    put("op", "register")
-                    put("epoch", identity.epoch)
-                    put("dh", identity.dhPublicB64)
-                    put("ed", identity.edPublicB64)
-                    put("backup", identity.backupB64)
-                    put("signature", identity.registerSignatureB64)
-                },
-                includeToken = true,
-            )
-            if (regRes.isSuccess && activeSession?.userId == userId) {
-                val updated = (activeSession ?: session).copy(
-                    identity = identity.copy(registeredOnServer = true),
-                )
-                activeSession = updated
-                vault.saveSession(updated)
+        ).mapCatching { it.ordinaryStatus(userId) }.getOrNull() ?: return
+        if (session !== activeSession) return
+
+        // This is an account key. Publishing it as a per-device secret-chat key would
+        // incorrectly identify every restored device as the original secret-chat session.
+        val existing = session.identity
+        if (status.identity != null) {
+            if (existing != null && !existing.registeredOnServer &&
+                status.identity.publicIdentity().matches(existing) && existing.backupB64 == status.backup
+            ) {
+                installIdentity(session, existing.copy(registeredOnServer = true))
             }
+            return
+        }
+        if (existing?.registeredOnServer == true) return
+        val identity = existing ?: OrdinaryBackup.create(userId).also {
+            // Persist first so loss of the registration reply is safe to retry.
+            installIdentity(session, it)
+        }
+        val pending = activeSession ?: return
+        if (pending.identity !== identity || pending.userId != userId) return
+        val registered = sendRawRequest(
+            action = "ordinary_e2ee",
+            payload = buildJsonObject {
+                put("op", "register")
+                put("epoch", identity.epoch)
+                put("dh", identity.dhPublicB64)
+                put("ed", identity.edPublicB64)
+                put("backup", identity.backupB64)
+                put("signature", identity.registerSignatureB64)
+            },
+            includeToken = true,
+        ).mapCatching { response ->
+            json.decodeFromJsonElement<OrdinaryE2eeIdentityDto>(response.jsonObject.getValue("identity"))
+                .publicIdentity()
+        }.getOrNull() ?: return
+        if (registered.userId == userId && registered.matches(identity)) {
+            installIdentity(pending, identity.copy(registeredOnServer = true))
         }
     }
 
@@ -493,10 +485,8 @@ class NiosWsClient(
             "message_reaction" -> {
                 val chatId = obj?.get("chat_id")?.jsonPrimitive?.longOrNull ?: return
                 val msgId = obj["message_id"]?.jsonPrimitive?.longOrNull ?: return
-                val reactionsObj = obj["reactions"] as? JsonObject ?: return
-                val reactions = reactionsObj.mapValues { it.value.jsonPrimitive.intOrNull ?: 0 }
-                    .filterValues { it > 0 }
-                _events.tryEmit(WsPushEvent.MessageReaction(chatId, msgId, reactions))
+                val update = ReactionUpdate.parse(obj) ?: return
+                _events.tryEmit(WsPushEvent.MessageReaction(chatId, msgId, update))
             }
             "chat_read" -> {
                 val chatId = obj?.get("chat_id")?.jsonPrimitive?.longOrNull ?: return

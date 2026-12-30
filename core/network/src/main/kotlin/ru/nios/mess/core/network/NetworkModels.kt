@@ -2,7 +2,7 @@ package ru.nios.mess.core.network
 
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
-import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.*
 
 @Serializable
 data class WsRequestEnvelope(
@@ -72,13 +72,47 @@ data class WsChatDto(
 )
 
 @Serializable
+data class PrivacyRuleDto(
+    val key: String,
+    @SerialName("default_policy") val policy: String,
+    @SerialName("always_allow") val alwaysAllow: List<Long> = emptyList(),
+    @SerialName("never_allow") val neverAllow: List<Long> = emptyList(),
+) {
+    // Editing a default must preserve the account's existing exceptions.
+    fun changeRequest(revision: Long): JsonObject = buildJsonObject {
+        put("key", key)
+        put("default_policy", policy)
+        putJsonArray("always_allow") { alwaysAllow.forEach { add(it) } }
+        putJsonArray("never_allow") { neverAllow.forEach { add(it) } }
+        if (revision > 0) put("expected_revision", revision)
+    }
+}
+
+@Serializable
+data class PrivacySettingsDto(
+    val rules: List<PrivacyRuleDto>,
+    val revision: Long = 0,
+)
+
+@Serializable
 data class WsSessionItemDto(
     val id: Long,
     @SerialName("device_info") val deviceInfo: String? = null,
     @SerialName("ip_address") val ipAddress: String? = null,
     @SerialName("created_at") val createdAt: String? = null,
     @SerialName("last_active") val lastActive: String? = null,
-)
+    @SerialName("is_current") val isCurrent: Boolean = false,
+) {
+    companion object {
+        // Older servers return the list directly. Newer ones also identify this session.
+        fun parseList(json: Json, value: JsonElement): List<WsSessionItemDto> {
+            val envelope = value as? JsonObject
+            val current = envelope?.get("current_session_id")?.jsonPrimitive?.longOrNull
+            return json.decodeFromJsonElement<List<WsSessionItemDto>>(envelope?.get("sessions") ?: value)
+                .map { if (it.id == current) it.copy(isCurrent = true) else it }
+        }
+    }
+}
 
 @Serializable
 data class OrdinaryE2eeIdentityDto(
@@ -128,7 +162,7 @@ sealed interface WsPushEvent {
     data class NewMessage(val message: WsMessageDto) : WsPushEvent
     data class MessageEdited(val message: WsMessageDto) : WsPushEvent
     data class MessageDeleted(val chatId: Long, val messageId: Long) : WsPushEvent
-    data class MessageReaction(val chatId: Long, val messageId: Long, val reactions: Map<String, Int>) : WsPushEvent
+    data class MessageReaction(val chatId: Long, val messageId: Long, val update: ReactionUpdate) : WsPushEvent
     data class ChatRead(val chatId: Long, val userId: Long?) : WsPushEvent
     data class ChatUpdated(val chatId: Long?) : WsPushEvent
     data object ChatStateChanged : WsPushEvent

@@ -20,17 +20,9 @@ import androidx.compose.ui.unit.dp
 import ru.nios.mess.core.designsystem.*
 import android.os.Build
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
-import androidx.compose.ui.draw.drawWithCache
-import androidx.compose.ui.draw.clipToBounds
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.*
-import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.semantics.Role
 import androidx.compose.foundation.selection.selectable
 import ru.nios.mess.core.data.AppearanceSettings
-import kotlin.math.cos
-import kotlin.math.sin
 
 @Composable
 internal fun AppearanceSettings.activePalette() =
@@ -38,72 +30,19 @@ internal fun AppearanceSettings.activePalette() =
     else Palette.from(palette).takeUnless { it == Palette.WALLPAPER } ?: Palette.NIOS
 
 @Composable
-private fun tideClock(): State<Float> {
-    if (rememberReducedMotion()) return remember { mutableFloatStateOf(0f) }
-    return rememberInfiniteTransition(label = "tide").animateFloat(
-        0f, (2 * Math.PI).toFloat(),
-        infiniteRepeatable(tween(11000, easing = LinearEasing)), label = "phase",
-    )
-}
-
-// Brushes and the ribbon path are reused. The animation clock invalidates drawing only.
-@Composable
-internal fun Tide(
-    palette: Palette,
-    modifier: Modifier,
-    colors: ColorScheme = MaterialTheme.colorScheme,
-    phase: State<Float> = tideClock(),
-) {
-    val ink = if (palette == Palette.WALLPAPER) colors.primary else palette.ink
-    val glow = if (palette == Palette.WALLPAPER) colors.tertiary else palette.glow
-    Box(modifier.clipToBounds().drawWithCache {
-        val w = size.width
-        val h = size.height
-        val base = Brush.linearGradient(listOf(lerp(ink, Color.Black, .4f), ink, lerp(glow, ink, .15f)))
-        val halo = Brush.radialGradient(listOf(glow, glow.copy(alpha = 0f)),
-            Offset(w * .7f, h * .7f), maxOf(w * .53f, 1f))
-        val ribbon = Brush.verticalGradient(listOf(glow.copy(alpha = .8f), ink.copy(alpha = .3f)))
-        val path = Path()
-        val hairline = Stroke(.8.dp.toPx())
-        onDrawBehind {
-            val t = phase.value + palette.ordinal * .85f
-            val x = cos(t) * .19f
-            val y = sin(t) * .25f
-            drawRect(base)
-            translate(w * x, h * y) {
-                drawRect(halo, topLeft = Offset(-w, -h), size = size * 3f)
-            }
-            repeat(9) { i ->
-                path.rewind()
-                val a = i * .041f
-                path.moveTo(-2f, h * (.52f + a + y))
-                path.cubicTo(w * (.31f + x), h * (1.45f - a + y),
-                    w * (.57f + x), h * (-.68f + 2.8f * a - y), w + 2f, h * (.32f + a - y))
-                drawPath(path, Color.White.copy(alpha = if (i == 0) .54f else .24f), style = hairline)
-                if (i == 0 || i == 8) {
-                    path.lineTo(w + 2f, h)
-                    path.lineTo(-2f, h)
-                    path.close()
-                    drawPath(path, ribbon, alpha = if (i == 0) .68f else .9f)
-                }
-            }
-        }
-    })
-}
-
-@Composable
 fun AppearanceScreen(
     appearance: AppearanceSettings,
     onPalette: (Palette) -> Unit,
     onMode: (ThemeMode) -> Unit,
     onBlack: (Boolean) -> Unit,
+    onMeshMotion: (Boolean) -> Unit,
     onBack: () -> Unit,
 ) {
     val selected = appearance.activePalette()
     val mode = ThemeMode.entries.find { it.name == appearance.themeMode } ?: ThemeMode.SYSTEM
     val dark = mode == ThemeMode.DARK || (mode == ThemeMode.SYSTEM && isSystemInDarkTheme())
     val choices = Palette.entries.filter { it != Palette.WALLPAPER || Build.VERSION.SDK_INT >= 31 }
-    val clock = tideClock()
+    val clock = meshClock()
     val colors = MaterialTheme.colorScheme
     val motion = MaterialTheme.motionScheme
     Column(Modifier.fillMaxSize().background(colors.surface).systemBarsPadding()
@@ -116,7 +55,7 @@ fun AppearanceScreen(
             verticalArrangement = Arrangement.spacedBy(16.dp)) {
             Box(Modifier.fillMaxWidth().heightIn(min = 164.dp).clip(MaterialTheme.shapes.extraLarge)) {
                 Crossfade(selected, modifier = Modifier.matchParentSize(), animationSpec = motion.defaultEffectsSpec(), label = "wall") {
-                    Tide(it, Modifier.fillMaxSize(), colors, clock)
+                    NiosMesh(it, Modifier.fillMaxSize(), colors, clock)
                 }
                 Column(Modifier.fillMaxWidth().align(Alignment.Center).padding(20.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Surface(shape = RoundedCornerShape(20.dp,20.dp,20.dp,5.dp), color = colors.surfaceContainerLowest) {
@@ -152,7 +91,7 @@ fun AppearanceScreen(
                                     .selectable(active, role = Role.RadioButton) { onPalette(palette) }
                                     .padding(5.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                                     Box(contentAlignment = Alignment.Center) {
-                                        Tide(palette, Modifier.fillMaxWidth().height(72.dp)
+                                        NiosMesh(palette, Modifier.fillMaxWidth().height(72.dp)
                                             .clip(RoundedCornerShape(corner - 5.dp)), preview, clock)
                                         androidx.compose.animation.AnimatedVisibility(active, enter = fadeIn(motion.fastEffectsSpec()) +
                                             scaleIn(motion.fastSpatialSpec()), exit = fadeOut(motion.fastEffectsSpec())) {
@@ -168,12 +107,22 @@ fun AppearanceScreen(
                     }
                 }
             }
-            GroupedSettingsCard(0, 1) {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                GroupedSettingsCard(0, 2) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Живой фон", style = MaterialTheme.typography.titleMedium)
+                        Text(if (rememberReducedMotion()) "Анимации отключены в системе"
+                            else "В чате, профиле и оформлении", style = MaterialTheme.typography.bodyMedium)
+                    }
+                    Switch(appearance.animateMesh, onMeshMotion, enabled = !rememberReducedMotion())
+                }
+                GroupedSettingsCard(1, 2) {
                 Column(Modifier.weight(1f)) {
                     Text("Чёрный фон", style = MaterialTheme.typography.titleMedium)
                     Text("В тёмном режиме", style = MaterialTheme.typography.bodyMedium)
                 }
                 Switch(appearance.amoledBlack, onBlack)
+                }
             }
             Spacer(Modifier.height(12.dp))
         }

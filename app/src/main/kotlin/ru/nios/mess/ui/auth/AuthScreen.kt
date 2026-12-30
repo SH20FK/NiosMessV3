@@ -165,7 +165,7 @@ private fun Expiry(deadline: Long) {
 }
 
 @Composable
-internal fun VerificationQr(url: String) {
+internal fun VerificationQr(url: String, description: String = "QR-код для подтверждения входа") {
     val bitmap by produceState<androidx.compose.ui.graphics.ImageBitmap?>(null, url) {
         value = withContext(Dispatchers.Default) {
             val size = 640
@@ -177,5 +177,5 @@ internal fun VerificationQr(url: String) {
                 .asImageBitmap()
         }
     }
-    bitmap?.let { Image(it, "QR-код для подтверждения входа", Modifier.size(220.dp)) }
+    bitmap?.let { Image(it, description, Modifier.size(220.dp)) }
 }

@@ -14,6 +14,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -24,9 +25,6 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.ui.semantics.*
 import ru.nios.mess.core.data.ChatEntity
 import ru.nios.mess.core.network.WsConnectionState
-import java.time.Instant
-import java.time.ZoneId
-import java.time.format.DateTimeFormatter
 
 internal val ChatEntity.kind get() = when {
     isSaved -> NiosEntityKind.SAVED
@@ -50,6 +48,8 @@ fun ChatListScreen(
     onRefresh: () -> Unit,
     onNewChatClick: () -> Unit,
     onSearch: () -> Unit = onNewChatClick,
+    onToggleMute: (ChatEntity) -> Unit = {},
+    drafts: Map<Long, ru.nios.mess.core.crypto.ChatDraft> = emptyMap(),
     modifier: Modifier = Modifier,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -74,9 +74,10 @@ fun ChatListScreen(
     var menu by remember { mutableStateOf(false) }
     var selecting by remember(selectedFilter) { mutableStateOf(false) }
     var ids by remember(selectedFilter) { mutableStateOf(emptySet<Long>()) }
-    val chosen = filtered.filter { it.id in ids }
+    val chosen = remember(filtered, ids) { filtered.filter { it.id in ids && !it.isSaved } }
     fun clear() { selecting = false; ids = emptySet() }
     fun toggle(chat: ChatEntity) {
+        if (chat.isSaved) return
         ids = if (chat.id in ids) ids - chat.id else ids + chat.id
         selecting = ids.isNotEmpty()
     }
@@ -96,6 +97,14 @@ fun ChatListScreen(
                 }, enabled = chosen.isNotEmpty()) {
                     Icon(Icons.Rounded.PushPin, if (unpin) "Открепить" else "Закрепить",
                         tint = if (unpin && chosen.isNotEmpty()) colors.primary else LocalContentColor.current)
+                }
+                val unmute = chosen.all { it.notificationsMuted }
+                IconButton({
+                    chosen.filter { it.notificationsMuted == unmute }.forEach(onToggleMute)
+                    clear()
+                }, enabled = chosen.isNotEmpty()) {
+                    Icon(if (unmute) Icons.Rounded.Notifications else Icons.Rounded.NotificationsOff,
+                        if (unmute) "Включить уведомления" else "Выключить уведомления")
                 }
                 IconButton({ chosen.forEach(onToggleArchive); clear() }, enabled = chosen.isNotEmpty()) {
                     if (selectedFilter == ChatFilter.ARCHIVE) Icon(Icons.Rounded.Unarchive, "Вернуть")
@@ -200,17 +209,18 @@ fun ChatListScreen(
                 }
                 items(filtered, key = { it.id }, contentType = { "chat" }) { chat ->
                     val picked = chat.id in ids
-                    ChatRow(chat, picked, chat.id == selectedChatId,
+                    ChatRow(chat, picked, chat.id == selectedChatId, drafts[chat.id]?.text,
                         Modifier.animateItem(motion.defaultEffectsSpec(), if (reduced) null else motion.defaultSpatialSpec(),
                             motion.fastEffectsSpec()).semantics {
                             if (selecting) selected = picked
-                            customActions = listOf(
+                            customActions = if (chat.isSaved) emptyList() else listOf(
+                                CustomAccessibilityAction(if (chat.notificationsMuted) "Включить уведомления" else "Выключить уведомления") { onToggleMute(chat); true },
                                 CustomAccessibilityAction(if (chat.isPinned) "Открепить" else "Закрепить") { onTogglePin(chat); true },
                                 CustomAccessibilityAction(if (chat.isArchived) "Вернуть" else "В архив") { onToggleArchive(chat); true },
                             )
                         }.combinedClickable(
                             onClick = { if (selecting) toggle(chat) else onChatClick(chat.id) },
-                            onLongClickLabel = "Выбрать", onLongClick = { toggle(chat) },
+                            onLongClickLabel = if (chat.isSaved) null else "Выбрать", onLongClick = if (chat.isSaved) null else ({ toggle(chat) }),
                         ))
                 }
             }
@@ -219,14 +229,14 @@ fun ChatListScreen(
 }
 
 @Composable
-private fun ChatRow(chat: ChatEntity, picked: Boolean, active: Boolean, modifier: Modifier) {
+private fun ChatRow(chat: ChatEntity, picked: Boolean, active: Boolean, draft: String?, modifier: Modifier) {
     val colors = MaterialTheme.colorScheme
     val type = MaterialTheme.typography
     val large = LocalDensity.current.fontScale > 1.35f
     val bg by animateColorAsState(if (picked || active) colors.primaryContainer else colors.surface,
         MaterialTheme.motionScheme.fastEffectsSpec(), label = "row")
     val time = remember(chat.lastMessageTime) { formatShortTime(chat.lastMessageTime) }
-    Row(modifier.fillMaxWidth().background(bg).padding(16.dp, 11.dp),
+    Row(modifier.fillMaxWidth().drawBehind { drawRect(bg) }.padding(16.dp, 11.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
         Crossfade(picked, animationSpec = MaterialTheme.motionScheme.fastEffectsSpec(), label = "selected") {
             if (it) Box(Modifier.size(54.dp).background(colors.primary, CircleShape), contentAlignment = Alignment.Center) {
@@ -242,8 +252,9 @@ private fun ChatRow(chat: ChatEntity, picked: Boolean, active: Boolean, modifier
                 if (chat.isSecret) Icon(Icons.Rounded.Lock, "Секретный чат", Modifier.size(16.dp), tint = colors.secondary)
                 if (chat.notificationsMuted) Icon(Icons.Rounded.NotificationsOff, "Без звука", Modifier.size(16.dp), tint = colors.onSurfaceVariant)
             }
-            Text(chat.lastMessagePreview.ifBlank { "Нет сообщений" }, style = type.bodyMedium,
-                color = colors.onSurfaceVariant, maxLines = if (large) 2 else 1, overflow = TextOverflow.Ellipsis)
+            Text(if (draft == null) chat.lastMessagePreview.ifBlank { "Нет сообщений" }
+                else "Черновик · ${draft.ifBlank { "Ответ" }}", style = type.bodyMedium,
+                color = if (draft != null) colors.tertiary else colors.onSurfaceVariant, maxLines = if (large) 2 else 1, overflow = TextOverflow.Ellipsis)
             if (large) Text(time, style = type.labelSmall, color = colors.onSurfaceVariant)
         }
         Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -256,13 +267,4 @@ private fun ChatRow(chat: ChatEntity, picked: Boolean, active: Boolean, modifier
             } else if (!large) Spacer(Modifier.height(22.dp))
         }
     }
-}
-
-private val timeFormatter = DateTimeFormatter.ofPattern("HH:mm")
-
-internal fun formatShortTime(iso: String?): String {
-    if (iso.isNullOrBlank()) return ""
-    return runCatching {
-        Instant.parse(iso).atZone(ZoneId.systemDefault()).format(timeFormatter)
-    }.getOrDefault("")
 }

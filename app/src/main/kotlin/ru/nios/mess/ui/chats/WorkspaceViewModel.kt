@@ -21,6 +21,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import ru.nios.mess.core.crypto.PendingMessage
+import ru.nios.mess.core.crypto.ChatDraft
 import ru.nios.mess.core.network.WsConnectionState
 import ru.nios.mess.core.network.WsSessionItemDto
 import ru.nios.mess.core.network.WsUserSummaryDto
@@ -39,6 +40,7 @@ enum class HistoryState { LOADING, READY, FAILED }
 @HiltViewModel
 class WorkspaceViewModel @Inject constructor(
     private val repository: MessengerRepository,
+    val keyTransfer: ru.nios.mess.core.data.KeyTransferRepository,
 ) : ViewModel() {
 
     val chats: StateFlow<List<ChatEntity>> = repository.observeChats()
@@ -72,6 +74,25 @@ class WorkspaceViewModel @Inject constructor(
     private val _pending = MutableStateFlow<List<PendingMessage>>(emptyList())
     val pending = _pending.asStateFlow()
     private val storage = Mutex()
+    private val _drafts = MutableStateFlow<Map<Long, ChatDraft>>(emptyMap())
+    val drafts = _drafts.asStateFlow()
+
+    fun saveDraft(chatId: Long, value: ChatDraft) {
+        val account = owner ?: return
+        val draft = value.takeUnless { it.text.isBlank() && it.replyId == null }
+        if (_drafts.value[chatId] == draft) return
+        _drafts.update { if (draft == null) it - chatId else it + (chatId to draft) }
+        viewModelScope.launch {
+            storage.withLock {
+                if (owner == account) {
+                    try {
+                        repository.saveDrafts(account, _drafts.value)
+                    } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                    catch (_: Exception) { _error.value = "Не удалось сохранить черновик" }
+                }
+            }
+        }
+    }
     private var owner: Long? = null
 
     private suspend fun bindAccount() = storage.withLock {
@@ -82,6 +103,10 @@ class WorkspaceViewModel @Inject constructor(
             } catch (_: java.io.IOException) {
                 _error.value = "Не удалось загрузить очередь отправки"
                 emptyList()
+            }
+            _drafts.value = try { repository.loadDrafts(id) } catch (_: java.io.IOException) {
+                _error.value = "Не удалось загрузить черновики"
+                emptyMap()
             }
             owner = id
         }
@@ -161,9 +186,13 @@ class WorkspaceViewModel @Inject constructor(
         historyJob = viewModelScope.launch {
             val result = repository.refreshHistory(chatId)
             if (isActive) history.value = if (result.isSuccess) HistoryState.READY else HistoryState.FAILED
+            result.getOrNull()?.let { repository.recoverHistory(chatId, it) }
         }
         loadChatSecurity(chatId)
     }
+
+    suspend fun loadEarlier(chatId: Long, before: Long) =
+        repository.refreshHistory(chatId, before = before)
 
     suspend fun findMessage(chatId: Long, id: Long): Boolean {
         // Keep the entire stretch of conversation navigable when jumping to an older result.
@@ -233,12 +262,18 @@ class WorkspaceViewModel @Inject constructor(
         viewModelScope.launch { repository.sendTyping(chatId) }
     }
 
-    fun deleteMessage(messageId: Long) {
-        viewModelScope.launch { repository.deleteMessage(messageId) }
+    fun deleteMessage(chatId: Long, messageId: Long) {
+        viewModelScope.launch {
+            repository.deleteMessage(chatId, messageId)
+                .onFailure { _error.value = "Не удалось удалить сообщение" }
+        }
     }
 
-    fun react(messageId: Long, emoji: String) {
-        viewModelScope.launch { repository.react(messageId, emoji) }
+    fun react(chatId: Long, messageId: Long, emoji: String) {
+        viewModelScope.launch {
+            repository.react(chatId, messageId, emoji)
+                .onFailure { _error.value = "Не удалось изменить реакцию" }
+        }
     }
 
     fun togglePin(chat: ChatEntity) {
@@ -249,6 +284,13 @@ class WorkspaceViewModel @Inject constructor(
                 pinned = newPinned,
                 archived = if (newPinned) false else null,
             ).onFailure { _error.value = "Не удалось изменить закрепление" }
+        }
+    }
+
+    fun toggleMute(chat: ChatEntity) {
+        viewModelScope.launch {
+            repository.setChatState(chat.id, muted = !chat.notificationsMuted)
+                .onFailure { _error.value = "Не удалось изменить уведомления" }
         }
     }
 
@@ -286,7 +328,7 @@ class WorkspaceViewModel @Inject constructor(
         _searchQuery.value = query
         _searchResults.value = SearchResults()
         searchFailed.value = false
-        val term = query.trim().removePrefix("@")
+        val term = searchTerm(query)
         _isSearching.value = term.length >= 2
         if (!_isSearching.value) return
         searchJob = viewModelScope.launch {
@@ -313,6 +355,25 @@ class WorkspaceViewModel @Inject constructor(
         }
     }
 
+    fun renameUser(username: String, complete: (String?) -> Unit) {
+        viewModelScope.launch {
+            val result = repository.renameUser(username).onSuccess { _me.value = it }
+            complete(result.exceptionOrNull()?.let { error ->
+                if (error.message?.contains("Username taken", ignoreCase = true) == true)
+                    "Это имя уже занято" else "Не удалось изменить имя пользователя. Попробуйте ещё раз."
+            })
+        }
+    }
+
+    fun uploadAvatar(jpeg: ByteArray, complete: (Boolean) -> Unit) {
+        viewModelScope.launch {
+            val result = repository.uploadAvatar(jpeg).onSuccess { url ->
+                _me.update { it?.copy(avatarUrl = url) }
+            }
+            complete(result.isSuccess)
+        }
+    }
+
     fun loadSettings() {
         viewModelScope.launch {
             sessionsFailed.value = false
@@ -335,6 +396,7 @@ class WorkspaceViewModel @Inject constructor(
             historyJob?.cancel()
             storage.withLock {
                 _pending.value = emptyList()
+                _drafts.value = emptyMap()
                 owner = null
             }
             _me.value = null

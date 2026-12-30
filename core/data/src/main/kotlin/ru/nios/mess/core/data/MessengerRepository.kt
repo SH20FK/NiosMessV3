@@ -1,5 +1,8 @@
 package ru.nios.mess.core.data
 
+import androidx.room.withTransaction
+import ru.nios.mess.core.network.messageAction
+import ru.nios.mess.core.network.ReactionUpdate
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -7,8 +10,16 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -24,19 +35,22 @@ import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import ru.nios.mess.core.crypto.AndroidKeyStoreVault
-import ru.nios.mess.core.crypto.NiosCryptoEngine
+import ru.nios.mess.core.crypto.OrdinaryIdentity
+import ru.nios.mess.core.crypto.OrdinaryMessage
 import ru.nios.mess.core.crypto.StoredSession
 import ru.nios.mess.core.crypto.PendingMessage
 import ru.nios.mess.core.network.NiosWsClient
 import ru.nios.mess.core.network.OrdinaryE2eeChatStatusDto
+import ru.nios.mess.core.network.OrdinaryE2eeIdentityDto
+import ru.nios.mess.core.network.publicIdentity
 import ru.nios.mess.core.network.WsChatDto
 import ru.nios.mess.core.network.WsConnectionState
 import ru.nios.mess.core.network.WsMessageDto
 import ru.nios.mess.core.network.WsPushEvent
 import ru.nios.mess.core.network.WsSessionItemDto
+import ru.nios.mess.core.network.PrivacyRuleDto
+import ru.nios.mess.core.network.PrivacySettingsDto
 import ru.nios.mess.core.network.WsUserSummaryDto
-import uniffi.nios_crypto.PeerPublicIdentity
-import uniffi.nios_crypto.SealMessageRequest
 import java.time.Instant
 
 data class ChatSecurityInfo(
@@ -66,12 +80,23 @@ class MessengerRepository(
     private val messageDao = database.messageDao()
     private val peerDao = database.peerIdentityDao()
 
+    private val inboxUpdates = Channel<Unit>(Channel.CONFLATED)
+    private val refreshLock = Mutex()
+    private val typingExpiry = java.util.concurrent.ConcurrentHashMap<Pair<Long, Long>, kotlinx.coroutines.Job>()
+
+    private fun scheduleInboxRefresh() { inboxUpdates.trySend(Unit) }
+
     private val _typingByChat = MutableStateFlow<Map<Long, Set<Long>>>(emptyMap())
     val typingByChat: StateFlow<Map<Long, Set<Long>>> = _typingByChat.asStateFlow()
 
     val connectionState: StateFlow<WsConnectionState> = wsClient.connectionState
 
     init {
+        scope.launch {
+            for (event in inboxUpdates) {
+                if (wsClient.connectionState.value == WsConnectionState.Connected) refreshChats()
+            }
+        }
         scope.launch {
             wsClient.events.collect { event -> handlePushEvent(event) }
         }
@@ -97,12 +122,30 @@ class MessengerRepository(
 
     suspend fun loadOutbox(owner: Long) = vault.loadOutbox(owner)
 
+    suspend fun loadDrafts(owner: Long) = vault.loadDrafts(owner)
+
+    suspend fun saveDrafts(owner: Long, drafts: Map<Long, ru.nios.mess.core.crypto.ChatDraft>) {
+        check(wsClient.accountId == owner)
+        vault.saveDrafts(owner, drafts)
+    }
+
     suspend fun saveOutbox(owner: Long, messages: List<PendingMessage>) {
         check(wsClient.accountId == owner)
         vault.saveOutbox(owner, messages)
     }
 
-    suspend fun refreshChats(): Result<Unit> = runCatching {
+    // A cached websocket response can resume on Main. Decode, open envelopes and map pages off the UI thread.
+    private suspend fun <T> onWorker(action: suspend () -> T): Result<T> =
+        kotlinx.coroutines.withContext(Dispatchers.IO) {
+            try { Result.success(action()) }
+            catch (e: kotlinx.coroutines.CancellationException) { throw e }
+            catch (e: Exception) { Result.failure(e) }
+        }
+
+    suspend fun refreshChats(): Result<Unit> = refreshLock.withLock { refreshInbox() }
+
+    private suspend fun refreshInbox(): Result<Unit> = onWorker {
+        val account = checkNotNull(wsClient.accountId)
         val el = wsClient.request(
             action = "list_chats",
             payload = buildJsonObject { put("include_topics", false) },
@@ -117,11 +160,18 @@ class MessengerRepository(
         }
 
         val session = wsClient.getCurrentSession()
-        val entities = list.map { dto -> dto.toEntity(session) }
+        // Bound first-use identity lookups and never verify a page of signatures on the UI thread.
+        val entities = withContext(Dispatchers.Default) {
+            val slots = Semaphore(6)
+            list.map { dto -> async { slots.withPermit { dto.toEntity(session) } } }.awaitAll()
+        }
+        check(session === wsClient.getCurrentSession())
+        check(account == wsClient.accountId)
         chatDao.upsertAll(entities)
     }
 
-    suspend fun refreshHistory(chatId: Long, pageSize: Int = 80, before: Long? = null): Result<Long?> = runCatching {
+    suspend fun refreshHistory(chatId: Long, pageSize: Int = 80, before: Long? = null): Result<Long?> = onWorker {
+        val account = checkNotNull(wsClient.accountId)
         val el = wsClient.request(
             action = "history",
             payload = buildJsonObject {
@@ -138,12 +188,30 @@ class MessengerRepository(
             else -> JsonArray(emptyList())
         }
         val session = wsClient.getCurrentSession()
-        val entities = rawList.mapNotNull {
-            runCatching { json.decodeFromJsonElement<WsMessageDto>(it) }.getOrNull()
-        }.map { dto -> dto.toEntity(session) }
-
+        val entities = withContext(Dispatchers.Default) {
+            val signers = mutableMapOf<Pair<Long, String>, String?>()
+            rawList.mapNotNull {
+                runCatching { json.decodeFromJsonElement<WsMessageDto>(it) }.getOrNull()
+            }.filter { it.chatId == chatId }.map { dto -> dto.toEntity(session, signers) }
+        }
+        check(session === wsClient.getCurrentSession())
+        check(account == wsClient.accountId)
         messageDao.upsertAll(entities)
         entities.minOfOrNull { it.id }
+    }
+
+    // Room stores display text. Re-fetch older locked pages after enrolling this phone.
+    suspend fun recoverHistory(chatId: Long, before: Long) {
+        val session = wsClient.getCurrentSession() ?: return
+        if (session.identity?.registeredOnServer != true) return
+        var cursor = before
+        val ids = messageDao.lockedBefore(chatId, before)
+        for (id in ids) {
+            if (session !== wsClient.getCurrentSession()) break
+            if (id >= cursor) continue
+            cursor = refreshHistory(chatId, before = id + 1).getOrNull() ?: break
+            if (cursor > id) break
+        }
     }
 
     suspend fun markRead(chatId: Long): Result<Unit> = runCatching {
@@ -177,32 +245,25 @@ class MessengerRepository(
         requireNotNull(e2eeStatus["required"]?.jsonPrimitive?.booleanOrNull)
         val status = json.decodeFromJsonElement<OrdinaryE2eeChatStatusDto>(e2eeStatus)
         val payload = if (status.required) {
-            val identity = checkNotNull(session.identity)
-            val peerIdentity = status.peer?.let {
-                peerDao.upsert(
-                    PeerIdentityEntity(
-                        userId = it.userId,
-                        epoch = it.epoch,
-                        dhPublicB64 = it.dh,
-                        edPublicB64 = it.ed,
-                        updatedAt = System.currentTimeMillis(),
-                    ),
-                )
-                PeerPublicIdentity(userId = it.userId, epoch = it.epoch, dhPublicB64 = it.dh)
+            val identity = session.identity
+            val own = status.own?.publicIdentity()
+            check(identity != null && identity.registeredOnServer &&
+                own != null && own.userId == ownUserId && own.matches(identity)
+            ) { "Восстановите ключи переписки в настройках." }
+            val peer = requireNotNull(status.peer).publicIdentity()
+            if (peer.userId != ownUserId) {
+                val cached = peerDao.get(peer.userId)
+                if (cached?.epoch == peer.epoch) {
+                    check(peer.ed == cached.edPublicB64 && peer.dh == cached.dhPublicB64)
+                } else {
+                    peerDao.upsert(PeerIdentityEntity(
+                        peer.userId, peer.epoch, peer.dh, peer.ed, System.currentTimeMillis(),
+                    ))
+                }
             }
-            val sealed = NiosCryptoEngine.sealMessage(
-                SealMessageRequest(
-                    chatId = chatId,
-                    senderId = ownUserId,
-                    senderEpoch = identity.epoch,
-                    senderDhPublicB64 = identity.dhPublicB64,
-                    senderEdSeedB64 = identity.edSeedB64,
-                    peer = peerIdentity,
-                    replyToId = replyToId,
-                    editId = null,
-                    plaintext = trimmed,
-                ),
-            )
+            val sealed = withContext(Dispatchers.Default) {
+                OrdinaryMessage.seal(chatId, ownUserId, identity, peer, replyToId, trimmed)
+            }
             buildJsonObject {
                 put("chat_id", chatId)
                 put("e2ee_content", sealed)
@@ -216,29 +277,38 @@ class MessengerRepository(
             }
         }
 
+        check(session === wsClient.getCurrentSession())
         val el = wsClient.request("send_message", payload).getOrThrow()
         val dto = json.decodeFromJsonElement<WsMessageDto>(el)
-        val entity = dto.toEntity(session).let {
-            if (it.isE2ee && !it.e2eeDecrypted) it.copy(text = trimmed, e2eeDecrypted = true) else it
+        val entity = withContext(Dispatchers.Default) {
+            dto.toEntity(session)
+        }.let {
+            if (dto.e2eeContent == null && it.isE2ee && it.senderId == ownUserId && it.chatId == chatId) {
+                it.copy(text = trimmed, e2eeDecrypted = true)
+            } else it
         }
         messageDao.upsert(entity)
-        scope.launch { refreshChats() }
+        scheduleInboxRefresh()
         entity
     }
 
-    suspend fun deleteMessage(messageId: Long): Result<Unit> = runCatching {
-        wsClient.request("delete_message", buildJsonObject { put("message_id", messageId) }).getOrThrow()
+    suspend fun deleteMessage(chatId: Long, messageId: Long): Result<Unit> = runCatching {
+        wsClient.request("delete_message", messageAction(chatId, messageId)).getOrThrow()
         messageDao.markDeleted(messageId)
+        scheduleInboxRefresh()
     }
 
-    suspend fun react(messageId: Long, emoji: String): Result<Unit> = runCatching {
-        wsClient.request(
-            "react",
-            buildJsonObject {
-                put("message_id", messageId)
-                put("emoji", emoji)
-            },
-        ).getOrThrow()
+    suspend fun react(chatId: Long, messageId: Long, emoji: String): Result<Unit> = runCatching {
+        val result = wsClient.request("react", messageAction(chatId, messageId, emoji)).getOrThrow()
+        applyReaction(chatId, messageId, checkNotNull(ReactionUpdate.parse(result.jsonObject)))
+    }
+
+    private suspend fun applyReaction(chatId: Long, messageId: Long, update: ReactionUpdate) {
+        database.withTransaction {
+            val current = messageDao.reactions(chatId, messageId) ?: return@withTransaction
+            val counts = update.applyTo(parseReactions(current))
+            messageDao.updateReactions(messageId, json.encodeToString(counts))
+        }
     }
 
     suspend fun setChatState(
@@ -282,7 +352,7 @@ class MessengerRepository(
         chatId
     }
 
-    suspend fun search(query: String): Result<SearchResults> = runCatching {
+    suspend fun search(query: String): Result<SearchResults> = onWorker {
         val el = wsClient.request(
             "search",
             buildJsonObject { put("q", query.trim()) },
@@ -326,7 +396,23 @@ class MessengerRepository(
         json.decodeFromJsonElement<WsUserSummaryDto>(el)
     }
 
-    suspend fun getChatSecurity(chatId: Long): Result<ChatSecurityInfo> = runCatching {
+    suspend fun renameUser(username: String): Result<WsUserSummaryDto> = onWorker {
+        val el = wsClient.request("update_profile", buildJsonObject {
+            put("username", username)
+        }).getOrThrow()
+        json.decodeFromJsonElement<WsUserSummaryDto>(el)
+    }
+
+    suspend fun uploadAvatar(jpeg: ByteArray): Result<String> = onWorker {
+        require(jpeg.size in 1..524_288)
+        val el = wsClient.request("upload_avatar", buildJsonObject {
+            put("filename", "avatar.jpg")
+            put("data_base64", java.util.Base64.getEncoder().encodeToString(jpeg))
+        }, timeoutMs = 45_000L).getOrThrow()
+        requireNotNull(el.jsonObject["avatar_url"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() })
+    }
+
+    suspend fun getChatSecurity(chatId: Long): Result<ChatSecurityInfo> = onWorker {
         val el = wsClient.request(
             "ordinary_e2ee",
             buildJsonObject {
@@ -340,8 +426,8 @@ class MessengerRepository(
             required = status.required,
             ownEpoch = status.own?.epoch,
             peerEpoch = status.peer?.epoch,
-            ownFingerprint = status.own?.let { NiosCryptoEngine.fingerprint(it.dh, it.ed) },
-            peerFingerprint = status.peer?.let { NiosCryptoEngine.fingerprint(it.dh, it.ed) },
+            ownFingerprint = status.own?.publicIdentity()?.fingerprint(),
+            peerFingerprint = status.peer?.publicIdentity()?.fingerprint(),
         )
     }
 
@@ -350,9 +436,16 @@ class MessengerRepository(
         json.decodeFromJsonElement<WsUserSummaryDto>(el)
     }
 
-    suspend fun listSessions(): Result<List<WsSessionItemDto>> = runCatching {
-        val el = wsClient.request("list_sessions").getOrThrow()
-        json.decodeFromJsonElement<List<WsSessionItemDto>>(el)
+    suspend fun getPrivacy(): Result<PrivacySettingsDto> = onWorker {
+        json.decodeFromJsonElement<PrivacySettingsDto>(wsClient.request("get_privacy").getOrThrow())
+    }
+
+    suspend fun changePrivacy(rule: PrivacyRuleDto, revision: Long): Result<Unit> = onWorker {
+        wsClient.request("set_privacy", rule.changeRequest(revision)).getOrThrow()
+    }
+
+    suspend fun listSessions(): Result<List<WsSessionItemDto>> = onWorker {
+        WsSessionItemDto.parseList(json, wsClient.request("list_sessions").getOrThrow())
     }
 
     suspend fun kickSession(sessionId: Long): Result<Unit> = runCatching {
@@ -360,8 +453,10 @@ class MessengerRepository(
     }
 
     suspend fun getDeviceKeyFingerprint(): String? {
-        val id = wsClient.getCurrentSession()?.identity ?: return null
-        return NiosCryptoEngine.fingerprint(id.dhPublicB64, id.edPublicB64)
+        val session = wsClient.getCurrentSession() ?: return null
+        val id = session.identity?.takeIf { it.registeredOnServer } ?: return null
+        val owner = session.userId ?: return null
+        return OrdinaryIdentity(owner, id.epoch, id.dhPublicB64, id.edPublicB64).fingerprint()
     }
 
     suspend fun signIn(token: String) {
@@ -377,6 +472,9 @@ class MessengerRepository(
 
     private suspend fun clearLocalChats() {
         vault.clearOutbox()
+        vault.clearDrafts()
+        typingExpiry.values.forEach { it.cancel() }
+        typingExpiry.clear()
         _typingByChat.value = emptyMap()
         chatDao.clearAll()
         messageDao.clearAll()
@@ -387,44 +485,48 @@ class MessengerRepository(
         val session = wsClient.getCurrentSession()
         when (event) {
             is WsPushEvent.NewMessage -> {
-                messageDao.upsert(event.message.toEntity(session))
-                refreshChats()
+                val message = event.message.toEntity(session)
+                if (session !== wsClient.getCurrentSession()) return
+                messageDao.upsert(message)
+                scheduleInboxRefresh()
             }
             is WsPushEvent.MessageEdited -> {
-                messageDao.upsert(event.message.toEntity(session))
-                refreshChats()
+                val message = event.message.toEntity(session)
+                if (session !== wsClient.getCurrentSession()) return
+                messageDao.upsert(message)
+                scheduleInboxRefresh()
             }
             is WsPushEvent.MessageDeleted -> {
                 messageDao.markDeleted(event.messageId)
-                refreshChats()
+                scheduleInboxRefresh()
             }
             is WsPushEvent.MessageReaction -> {
-                messageDao.updateReactions(event.messageId, json.encodeToString(event.reactions))
+                applyReaction(event.chatId, event.messageId, event.update)
             }
-            is WsPushEvent.ChatRead -> refreshChats()
-            is WsPushEvent.ChatUpdated -> refreshChats()
-            WsPushEvent.ChatStateChanged -> refreshChats()
+            is WsPushEvent.ChatRead -> scheduleInboxRefresh()
+            is WsPushEvent.ChatUpdated -> scheduleInboxRefresh()
+            WsPushEvent.ChatStateChanged -> scheduleInboxRefresh()
             is WsPushEvent.UserStatus -> chatDao.setPartnerOnline(event.userId, event.isOnline)
             is WsPushEvent.Typing -> {
-                val current = _typingByChat.value.toMutableMap()
-                val set = current[event.chatId].orEmpty().toMutableSet()
-                set.add(event.userId)
-                current[event.chatId] = set
-                _typingByChat.value = current
-                scope.launch {
+                val key = event.chatId to event.userId
+                _typingByChat.update { it + (event.chatId to (it[event.chatId].orEmpty() + event.userId)) }
+                val timeout = scope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
                     kotlinx.coroutines.delay(4_000L)
-                    val updated = _typingByChat.value.toMutableMap()
-                    val s = updated[event.chatId]?.toMutableSet() ?: return@launch
-                    s.remove(event.userId)
-                    if (s.isEmpty()) updated.remove(event.chatId) else updated[event.chatId] = s
-                    _typingByChat.value = updated
+                    if (typingExpiry.remove(key, checkNotNull(coroutineContext[kotlinx.coroutines.Job]))) {
+                        _typingByChat.update { map ->
+                            val left = map[event.chatId].orEmpty() - event.userId
+                            if (left.isEmpty()) map - event.chatId else map + (event.chatId to left)
+                        }
+                    }
                 }
+                typingExpiry.put(key, timeout)?.cancel()
+                timeout.start()
             }
             is WsPushEvent.RegionUnavailable -> Unit
         }
     }
 
-    private fun WsChatDto.toEntity(session: StoredSession?): ChatEntity {
+    private suspend fun WsChatDto.toEntity(session: StoredSession?): ChatEntity {
         val last = lastMessage
         val preview = when {
             last == null -> ""
@@ -467,8 +569,11 @@ class MessengerRepository(
         )
     }
 
-    private fun WsMessageDto.toEntity(session: StoredSession?): MessageEntity {
-        val decrypted = if (isE2ee) decryptE2eeText(this, session) else null
+    private suspend fun WsMessageDto.toEntity(
+        session: StoredSession?,
+        signers: MutableMap<Pair<Long, String>, String?> = mutableMapOf(),
+    ): MessageEntity {
+        val decrypted = if (isE2ee && !isDeleted) decryptE2eeText(this, session, signers) else null
         val text = when {
             isDeleted -> "Сообщение удалено"
             isE2ee -> decrypted ?: "Зашифровано ключом другой сессии"
@@ -492,17 +597,47 @@ class MessengerRepository(
         )
     }
 
-    private fun decryptE2eeText(dto: WsMessageDto, session: StoredSession?): String? {
+    private suspend fun decryptE2eeText(
+        dto: WsMessageDto,
+        session: StoredSession?,
+        signers: MutableMap<Pair<Long, String>, String?> = mutableMapOf(),
+    ): String? {
         val raw = dto.e2eeContent ?: return null
         val identity = session?.identity ?: return null
         val ownUserId = session.userId ?: return null
         return runCatching {
-            NiosCryptoEngine.openMessage(
-                e2eeContentB64 = raw,
-                ownUserId = ownUserId,
-                ownDhPrivateB64 = identity.dhPrivateB64,
-                expectedSenderEdB64 = null,
-            ).plaintext
+            val message = OrdinaryMessage(
+                raw, dto.chatId, dto.senderId, dto.replyToId, dto.editedAt?.let { dto.id },
+            )
+            val signer = if (dto.senderId == ownUserId) {
+                require(message.senderEpoch == identity.epoch)
+                identity.edPublicB64
+            } else {
+                val key = dto.senderId to message.senderEpoch
+                if (key !in signers) {
+                    signers[key] = runCatching { senderKey(session, key.first, key.second) }.getOrNull()
+                }
+                requireNotNull(signers[key])
+            }
+            message.open(ownUserId, identity, signer)
         }.getOrNull()
+    }
+
+    private suspend fun senderKey(session: StoredSession, sender: Long, epoch: String): String {
+        val known = peerDao.get(sender)
+        if (known?.epoch == epoch) return known.edPublicB64
+        check(session === wsClient.getCurrentSession())
+        val result = wsClient.request("ordinary_e2ee", buildJsonObject {
+            put("op", "identity")
+            put("user_id", sender)
+            put("epoch", epoch)
+        }).getOrThrow()
+        val peer = json.decodeFromJsonElement<OrdinaryE2eeIdentityDto>(result).publicIdentity()
+        require(peer.userId == sender && peer.epoch == epoch)
+        check(session === wsClient.getCurrentSession())
+        if (known == null) {
+            peerDao.upsert(PeerIdentityEntity(sender, epoch, peer.dh, peer.ed, System.currentTimeMillis()))
+        }
+        return peer.ed
     }
 }

@@ -1,0 +1,124 @@
+name: Android OTA release
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Sign with the permanent key and publish a public GitHub release
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+      - name: Install Android SDK
+        run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.1" "build-tools;36.0.0"'
+      - name: Test and build the unsigned APK
+        run: |
+          bash ./gradlew --no-daemon -PniosReleaseNumber="$GITHUB_RUN_NUMBER" testDebugUnitTest :app:assembleRelease
+      - name: Validate release packaging with a disposable key
+        if: ${{ !inputs.publish }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          tools="$ANDROID_HOME/build-tools/36.0.0"
+          key="$RUNNER_TEMP/test.p12"
+          apk="$RUNNER_TEMP/test.apk"
+          trap 'rm -f -- "$key" "$apk" "$apk.idsig"' EXIT
+          export TEST_PASSWORD="$(openssl rand -hex 32)"
+          keytool -genkeypair -storetype PKCS12 -alias niosmess -keystore "$key" \
+            -storepass:env TEST_PASSWORD -keypass:env TEST_PASSWORD -keyalg RSA -keysize 3072 \
+            -dname "CN=Disposable packaging check" -validity 1
+          "$tools/apksigner" sign --ks "$key" --ks-key-alias niosmess \
+            --ks-pass env:TEST_PASSWORD --key-pass env:TEST_PASSWORD \
+            --out "$apk" app/build/outputs/apk/release/app-release-unsigned.apk
+          "$tools/apksigner" verify --verbose "$apk"
+          "$tools/aapt" dump badging "$apk" > "$RUNNER_TEMP/badging.txt"
+          grep -F "package: name='ru.nios.mess' versionCode='$((30000 + GITHUB_RUN_NUMBER))' versionName='3.0.$GITHUB_RUN_NUMBER'" "$RUNNER_TEMP/badging.txt"
+          if grep -q '^application-debuggable' "$RUNNER_TEMP/badging.txt"; then exit 1; fi
+      - uses: actions/upload-artifact@v7
+        if: inputs.publish
+        with:
+          name: unsigned-android
+          path: app/build/outputs/apk/release/app-release-unsigned.apk
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    if: inputs.publish
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: unsigned-android
+      - name: Prepare release
+        run: |
+          set -euo pipefail
+          echo "TAG=v3.0.$GITHUB_RUN_NUMBER" >> "$GITHUB_ENV"
+          echo "APK=NiosMess-$((30000 + GITHUB_RUN_NUMBER)).apk" >> "$GITHUB_ENV"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;36.0.0"
+      - name: Sign and validate APK
+        shell: bash
+        env:
+          SIGNING_KEY: ${{ secrets.NIOS_SIGNING_KEY }}
+          SIGNING_PASSWORD: ${{ secrets.NIOS_SIGNING_PASSWORD }}
+        run: |
+          set -euo pipefail
+          : "${SIGNING_KEY:?Set NIOS_SIGNING_KEY in Actions secrets}"
+          : "${SIGNING_PASSWORD:?Set NIOS_SIGNING_PASSWORD in Actions secrets}"
+          umask 077
+          tools="$ANDROID_HOME/build-tools/36.0.0"
+          key="$RUNNER_TEMP/niosmess.p12"
+          trap 'rm -f -- "$key"' EXIT
+          printf '%s' "$SIGNING_KEY" | base64 --decode > "$key"
+          unset SIGNING_KEY
+          "$tools/apksigner" sign --ks "$key" --ks-key-alias niosmess \
+            --ks-pass env:SIGNING_PASSWORD --key-pass env:SIGNING_PASSWORD \
+            --out "$APK" app-release-unsigned.apk
+          unset SIGNING_PASSWORD
+          "$tools/apksigner" verify --verbose "$APK"
+          "$tools/aapt" dump badging "$APK" > "$RUNNER_TEMP/badging.txt"
+          grep -F "package: name='ru.nios.mess' versionCode='$((30000 + GITHUB_RUN_NUMBER))' versionName='${TAG#v}'" "$RUNNER_TEMP/badging.txt"
+          if grep -q '^application-debuggable' "$RUNNER_TEMP/badging.txt"; then exit 1; fi
+      - name: Check signing continuity and publish to GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          previous=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases \
+            --limit 1 --json tagName --jq '.[0].tagName // empty')
+          if [[ -n "$previous" ]]; then
+            [[ "$previous" =~ ^v3\.0\.([0-9]+)$ ]] && (( GITHUB_RUN_NUMBER > BASH_REMATCH[1] )) || exit 1
+            gh release download "$previous" --repo "$GITHUB_REPOSITORY" --pattern 'NiosMess-*.apk' --dir old
+            signer() {
+              "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$1" | grep 'certificate SHA-256 digest:'
+            }
+            current=$(signer "$APK")
+            last=$(signer old/NiosMess-*.apk)
+            [[ -n "$last" && "$last" == "$current" ]] || exit 1
+          fi
+          gh release create "$TAG" "$APK" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "NiosMess $TAG" --generate-notes --latest

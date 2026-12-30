@@ -101,6 +101,7 @@ fun WorkspaceShell(
     onSetThemeMode: (ThemeMode) -> Unit,
     onSetAmoledBlack: (Boolean) -> Unit,
     onLoggedOut: () -> Unit,
+    onMeshMotion: (Boolean) -> Unit = {},
 ) {
     val chats by viewModel.chats.collectAsStateWithLifecycle()
     val connectionState by viewModel.connectionState.collectAsStateWithLifecycle()
@@ -263,7 +264,10 @@ fun WorkspaceShell(
                                 detailPlaceholder = { DetailPlaceholder() },
                             ),
                         ) {
+                            val drafts by viewModel.drafts.collectAsStateWithLifecycle()
                             ChatListScreen(
+                                drafts = drafts,
+                                onToggleMute = viewModel::toggleMute,
                                 chats = chats,
                                 connectionState = connectionState,
                                 selectedFilter = selectedFilter,
@@ -293,7 +297,12 @@ fun WorkspaceShell(
                                 viewModel.openChat(key.chatId)
                             }
 
-                            ChatDetailScreen(
+                            if (currentUserId != null) ChatDetailScreen(
+                                initialDraft = viewModel.drafts.value[key.chatId],
+                                onDraft = { viewModel.saveDraft(key.chatId, it) },
+                                loadEarlier = { viewModel.loadEarlier(key.chatId, it) },
+                                transfer = viewModel.keyTransfer,
+                                onImported = { viewModel.refreshChats(); viewModel.openChat(key.chatId) },
                                 chat = chat,
                                 messages = messages,
                                 ownUserId = currentUserId,
@@ -313,8 +322,9 @@ fun WorkspaceShell(
                                 findMessage = { viewModel.findMessage(key.chatId, it) },
                                 missingMessage = { scope.launch { snackbarHostState.showSnackbar("Сообщение недоступно") } },
                                 onNotifyTyping = { viewModel.notifyTyping(key.chatId) },
-                                onDeleteMessage = viewModel::deleteMessage,
-                                onReact = viewModel::react,
+                                onDeleteMessage = { viewModel.deleteMessage(key.chatId, it) },
+                                onReact = { id, emoji -> viewModel.react(key.chatId, id, emoji) },
+                                palette = appearance.activePalette(),
                                 onOpenSecurityInfo = { viewModel.loadChatSecurity(key.chatId) },
                             )
                         }
@@ -336,17 +346,24 @@ fun WorkspaceShell(
                             LaunchedEffect(connectionState) { viewModel.loadProfile() }
                             val failed by viewModel.profileFailed.collectAsStateWithLifecycle()
                             ProfileScreen(me, appearance.activePalette(), failed,
-                                viewModel::loadProfile, viewModel::editProfile, ::saved)
+                                viewModel::loadProfile, viewModel::editProfile, ::saved,
+                                onRename = viewModel::renameUser, onPhoto = viewModel::uploadAvatar)
                         }
                         entry<SettingsKey> {
                             LaunchedEffect(connectionState) { viewModel.loadSettings() }
                             val failed by viewModel.sessionsFailed.collectAsStateWithLifecycle()
                             SettingsScreen(sessions, deviceFingerprint, failed, appearance.activePalette(),
                                 viewModel::loadSettings, { backStack.add(AppearanceKey) },
-                                viewModel::kickSession, { viewModel.logout(onLoggedOut) })
+                                viewModel::kickSession, { viewModel.logout(onLoggedOut) },
+                                keyTransfer = {
+                                    ru.nios.mess.ui.keys.TransferCard(viewModel.keyTransfer) {
+                                        viewModel.loadSettings()
+                                        viewModel.refreshChats()
+                                    }
+                                })
                         }
                         entry<AppearanceKey> {
-                            AppearanceScreen(appearance, onSetPalette, onSetThemeMode, onSetAmoledBlack) {
+                            AppearanceScreen(appearance, onSetPalette, onSetThemeMode, onSetAmoledBlack, onMeshMotion) {
                                 backStack.removeLastOrNull()
                             }
                         }

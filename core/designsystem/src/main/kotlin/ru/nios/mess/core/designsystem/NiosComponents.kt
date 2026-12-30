@@ -39,6 +39,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.layout.ContentScale
@@ -92,17 +93,17 @@ fun ShapeMorphAvatar(
     }
 
     val palette = MaterialTheme.colorScheme
-    val (initialBg, initialFg) = when (Math.floorMod(displayName.hashCode(), 3)) {
-        0 -> palette.primaryContainer to palette.onPrimaryContainer
-        1 -> palette.secondaryContainer to palette.onSecondaryContainer
-        else -> palette.tertiaryContainer to palette.onTertiaryContainer
-    }
+    val swatch = Math.floorMod(displayName.hashCode(), 3)
     val containerColor by animateColorAsState(
         targetValue = when (entityKind) {
             NiosEntityKind.SAVED -> MaterialTheme.colorScheme.primary
             NiosEntityKind.GROUP -> MaterialTheme.colorScheme.secondaryContainer
             NiosEntityKind.CHANNEL -> MaterialTheme.colorScheme.tertiaryContainer
-            NiosEntityKind.DIRECT -> initialBg
+            NiosEntityKind.DIRECT -> when (swatch) {
+                0 -> palette.primaryContainer
+                1 -> palette.secondaryContainer
+                else -> palette.tertiaryContainer
+            }
         },
         animationSpec = MaterialTheme.motionScheme.defaultEffectsSpec(),
         label = "avatarBg",
@@ -112,16 +113,27 @@ fun ShapeMorphAvatar(
         NiosEntityKind.SAVED -> MaterialTheme.colorScheme.onPrimary
         NiosEntityKind.GROUP -> MaterialTheme.colorScheme.onSecondaryContainer
         NiosEntityKind.CHANNEL -> MaterialTheme.colorScheme.onTertiaryContainer
-        NiosEntityKind.DIRECT -> initialFg
+        NiosEntityKind.DIRECT -> when (swatch) {
+            0 -> palette.onPrimaryContainer
+            1 -> palette.onSecondaryContainer
+            else -> palette.onTertiaryContainer
+        }
     }
 
     val initials = remember(displayName) {
-        displayName.trim()
-            .split(Regex("\\s+"))
-            .filter { it.isNotBlank() }
-            .take(2)
-            .joinToString("") { it.first().uppercaseChar().toString() }
-            .ifEmpty { "N" }
+        buildString {
+            var count = 0
+            var start = true
+            for (i in displayName.indices) {
+                val space = displayName[i].isWhitespace()
+                if (start && !space) {
+                    appendCodePoint(Character.toUpperCase(displayName.codePointAt(i)))
+                    if (++count == 2) break
+                }
+                start = space
+            }
+            if (isEmpty()) append('N')
+        }
     }
 
     Box(modifier = modifier.size(size)) {
@@ -129,7 +141,7 @@ fun ShapeMorphAvatar(
             modifier = Modifier
                 .fillMaxSize()
                 .clip(shape)
-                .background(containerColor),
+                .drawBehind { drawRect(containerColor) },
             contentAlignment = Alignment.Center,
         ) {
             if (entityKind == NiosEntityKind.SAVED) {

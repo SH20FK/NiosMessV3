@@ -32,5 +32,7 @@ dependencies {
     implementation(libs.datastore.preferences)
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.kotlinx.coroutines.core)
+    // Lightweight X25519, Ed25519 and HKDF for the interoperable NiosMess wire format.
+    implementation("org.bouncycastle:bcprov-jdk18on:1.87")
     testImplementation(libs.junit)
 }

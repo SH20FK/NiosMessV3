@@ -40,7 +40,7 @@ fun SearchScreen(
     val colors = MaterialTheme.colorScheme
     val type = MaterialTheme.typography
     val focus = remember { FocusRequester() }
-    val term = query.trim().removePrefix("@")
+    val term = ru.nios.mess.ui.chats.searchTerm(query)
     val recent = remember(chats, term) {
         chats.filter { !it.isSaved && !it.isArchived && it.name.contains(term, ignoreCase = true) }
             .sortedByDescending { it.lastMessageTimestamp }.take(8)

@@ -2,92 +2,46 @@
 
 package ru.nios.mess.ui.chats
 
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.expandVertically
-import androidx.compose.animation.shrinkVertically
-import androidx.compose.animation.core.animateDpAsState
-import ru.nios.mess.core.designsystem.statePulse
-import ru.nios.mess.core.designsystem.rememberReducedMotion
-import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.navigationBarsPadding
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.animation.*
+import androidx.compose.animation.core.*
+import androidx.compose.foundation.*
+import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.input.TextFieldLineLimits
-import androidx.compose.foundation.text.input.rememberTextFieldState
-import androidx.compose.foundation.text.input.clearText
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
-import java.time.Instant
-import java.time.ZoneId
-import java.time.format.DateTimeFormatter
-import java.time.format.FormatStyle
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.*
 import androidx.compose.material.icons.automirrored.rounded.Reply
-import androidx.compose.material.icons.automirrored.rounded.Send
-import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.Lock
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import ru.nios.mess.core.data.MessageEntity
+import ru.nios.mess.core.designsystem.*
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.lazy.*
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.runtime.saveable.rememberSaveable
 import ru.nios.mess.core.crypto.PendingMessage
 import ru.nios.mess.core.data.ChatEntity
 import ru.nios.mess.core.data.ChatSecurityInfo
-import ru.nios.mess.core.data.MessageEntity
-import ru.nios.mess.core.designsystem.NiosEntityKind
-import ru.nios.mess.core.designsystem.NiosHaptic
-import ru.nios.mess.core.designsystem.NiosThemeDefaults
-import ru.nios.mess.core.designsystem.ShapeMorphAvatar
-import ru.nios.mess.core.designsystem.rememberNiosHaptics
-
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.material3.LoadingIndicator
-import androidx.compose.material3.TextButton
-import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.rememberUpdatedState
-import androidx.compose.runtime.snapshotFlow
+import java.time.ZoneId
+import java.time.LocalDate
+import java.time.format.DateTimeFormatter
+import java.time.format.FormatStyle
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.collectLatest
+import ru.nios.mess.core.crypto.ChatDraft
+import ru.nios.mess.core.data.KeyTransferRepository
+import ru.nios.mess.ui.keys.KeyTransferDialog
 import kotlinx.coroutines.withTimeoutOrNull
 
 @Composable
@@ -114,19 +68,85 @@ fun ChatDetailScreen(
     targetId: Long? = null,
     findMessage: suspend (Long) -> Boolean = { false },
     missingMessage: () -> Unit = {},
+    palette: Palette = Palette.NIOS,
     modifier: Modifier = Modifier,
+    initialDraft: ChatDraft? = null,
+    onDraft: (ChatDraft) -> Unit = {},
+    loadEarlier: (suspend (Long) -> Result<Long?>)? = null,
+    transfer: KeyTransferRepository? = null,
+    onImported: () -> Unit = {},
 ) {
-    val haptics = rememberNiosHaptics()
+    val draft = remember { androidx.compose.foundation.text.input.TextFieldState(initialDraft?.text.orEmpty()) }
     val reduced = rememberReducedMotion()
     val motion = MaterialTheme.motionScheme
 
-    val draft = rememberTextFieldState()
+    val colors = MaterialTheme.colorScheme
     val list = rememberLazyListState()
+    val zone = ZoneId.systemDefault()
+    val times = remember(zone) { MessageTimes(zone) }
     val scope = rememberCoroutineScope()
+    val byId = remember(messages) { messages.associateBy { it.id } }
     val current by rememberUpdatedState(messages)
     val queueSize by rememberUpdatedState(pending.size)
     var highlight by remember { mutableStateOf<Long?>(null) }
     var jump by rememberSaveable(targetId) { mutableStateOf(targetId) }
+    var replyId by remember { mutableStateOf(initialDraft?.replyId) }
+    var excerpt by remember { mutableStateOf(initialDraft?.excerpt) }
+    val saveDraft by rememberUpdatedState(onDraft)
+    fun value() = ChatDraft(draft.text.toString(), replyId, excerpt)
+    LaunchedEffect(draft) {
+        snapshotFlow { value() }.collectLatest { item ->
+            if (item.text.isNotEmpty()) kotlinx.coroutines.delay(600)
+            saveDraft(item)
+        }
+    }
+    DisposableEffect(draft) { onDispose { saveDraft(value()) } }
+    androidx.lifecycle.compose.LifecycleEventEffect(androidx.lifecycle.Lifecycle.Event.ON_STOP) { saveDraft(value()) }
+    var showTransfer by remember { mutableStateOf(false) }
+    var earlierFailed by remember { mutableStateOf(false) }
+    var loadingEarlier by remember { mutableStateOf(false) }
+    var exhausted by remember(history) { mutableStateOf(false) }
+    var retryPage by remember { mutableIntStateOf(0) }
+    val oldest = messages.lastOrNull()?.id
+    LaunchedEffect(history, oldest, retryPage, jump) {
+        if (loadEarlier == null || oldest == null || exhausted || jump != null || history != HistoryState.READY) return@LaunchedEffect
+        snapshotFlow {
+            val info = list.layoutInfo
+            info.visibleItemsInfo.isNotEmpty() && (list.firstVisibleItemIndex > 0 || !list.canScrollForward) &&
+                info.visibleItemsInfo.last().index >= info.totalItemsCount - 5
+        }.first { it }
+        loadingEarlier = true
+        earlierFailed = false
+        try {
+            loadEarlier(oldest)
+                .onSuccess { exhausted = it == null || it >= oldest }
+                .onFailure { earlierFailed = true }
+        } finally { loadingEarlier = false }
+    }
+    var actions by remember { mutableStateOf<Long?>(null) }
+    var showSecuritySheet by remember { mutableStateOf(false) }
+    var searching by rememberSaveable { mutableStateOf(false) }
+    var term by rememberSaveable { mutableStateOf("") }
+    var selection by rememberSaveable { mutableIntStateOf(0) }
+    val results = remember(messages, term) {
+        if (term.isBlank()) emptyList() else messages.filter { it.text.contains(term.trim(), ignoreCase = true) }
+    }
+    fun closeSearch() { searching = false; term = ""; selection = 0 }
+    fun stopReply() { replyId = null; excerpt = null }
+    fun startReply(message: MessageEntity, part: String?) {
+        closeSearch()
+        excerpt = part
+        replyId = message.id
+    }
+    fun latest() {
+        jump = null
+        scope.launch { if (reduced) list.scrollToItem(0) else list.animateScrollToItem(0) }
+    }
+    val source = replyId?.let(byId::get)
+    LaunchedEffect(results, selection) {
+        if (selection > results.lastIndex) selection = 0
+        results.getOrNull(selection)?.let { jump = it.id }
+    }
     LaunchedEffect(jump, history) {
         val id = jump ?: return@LaunchedEffect
         if (history == HistoryState.LOADING) return@LaunchedEffect
@@ -135,12 +155,18 @@ fun ChatDetailScreen(
         }
         val index = current.indexOfFirst { it.id == id }
         if (index >= 0) {
-            if (reduced) list.scrollToItem(index + queueSize) else list.animateScrollToItem(index + queueSize)
+            val position = index + queueSize
+            val offset = -list.layoutInfo.viewportSize.height / 3
+            if (reduced) list.scrollToItem(position, offset) else list.animateScrollToItem(position, offset)
             highlight = id
-            kotlinx.coroutines.delay(1250)
-            highlight = null
         } else missingMessage()
         jump = null
+    }
+    LaunchedEffect(highlight) {
+        if (highlight != null) {
+            kotlinx.coroutines.delay(1350)
+            highlight = null
+        }
     }
     LaunchedEffect(history, messages.firstOrNull()?.id, jump, pending.size) {
         if (history == HistoryState.READY && jump == null && messages.isNotEmpty()) {
@@ -148,370 +174,176 @@ fun ChatDetailScreen(
             onRead()
         }
     }
-    val byId = remember(messages) { messages.associateBy { it.id } }
-    var replyTo by remember { mutableStateOf<MessageEntity?>(null) }
-    var showSecuritySheet by remember { mutableStateOf(false) }
-    val typingCallback by rememberUpdatedState(onNotifyTyping)
-    LaunchedEffect(draft) {
-        var lastSent = -2500L
-        snapshotFlow { draft.text.toString() }.collect { text ->
-            val now = android.os.SystemClock.elapsedRealtime()
-            if (text.isNotBlank() && now - lastSent >= 2500L) {
-                lastSent = now
-                typingCallback()
-            }
-        }
-    }
-
-    LaunchedEffect(chat?.id) {
-        replyTo = null
-    }
-
-    val entityKind = when {
-        chat?.isSaved == true -> NiosEntityKind.SAVED
-        chat?.chatType == "group" -> NiosEntityKind.GROUP
-        chat?.chatType == "channel" -> NiosEntityKind.CHANNEL
-        else -> NiosEntityKind.DIRECT
-    }
-
-    Column(
-        modifier = modifier
-            .fillMaxSize()
-            .background(MaterialTheme.colorScheme.surfaceContainerLow)
-            .statusBarsPadding()
-            .imePadding(),
-    ) {
-        // Top app bar
-        Surface(
-            color = MaterialTheme.colorScheme.surfaceContainerLowest,
-            shape = RoundedCornerShape(bottomStart = 18.dp, bottomEnd = 18.dp),
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 8.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                if (showBackButton) {
-                    IconButton(onClick = onBack) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                            contentDescription = "Назад",
-                        )
-                    }
-                } else {
-                    Spacer(Modifier.size(8.dp))
-                }
-
-                ShapeMorphAvatar(
-                    displayName = chat?.name ?: "Чат",
-                    avatarUrl = chat?.avatarUrl,
-                    entityKind = entityKind,
-                    isOnline = chat?.isOnline == true,
-                    size = 42.dp,
-                )
-
-                Column(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(1.dp),
-                ) {
-                    Text(
-                        text = chat?.name ?: "Чат",
-                        style = MaterialTheme.typography.titleMedium,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                        text = when {
-                            isTyping -> "печатает…"
-                            chat?.isSaved == true -> "Личное облако"
-                            chat?.isOnline == true -> "в сети"
-                            chat?.chatType == "group" && chat.membersCount > 0 -> "${chat.membersCount} участн."
-                            else -> chat?.username?.let { "@$it" } ?: "не в сети"
-                        },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = if (isTyping || chat?.isOnline == true) {
-                            MaterialTheme.colorScheme.primary
-                        } else {
-                            MaterialTheme.colorScheme.onSurfaceVariant
-                        },
-                        maxLines = 1,
-                    )
-                }
-
-                Surface(
-                    color = if (securityInfo?.required == true || chat?.isSecret == true) {
-                        NiosThemeDefaults.extendedColors.secureContainer
+    val showLatest by remember { derivedStateOf { list.firstVisibleItemIndex > 0 } }
+    Box(modifier.fillMaxSize().background(colors.surface)) {
+        NiosMesh(palette, Modifier.matchParentSize(), wallpaper = true)
+        Column(Modifier.fillMaxSize().imePadding()) {
+            Surface(color = colors.surfaceContainerLowest, modifier = Modifier.fillMaxWidth()) {
+                Row(Modifier.statusBarsPadding().padding(horizontal = 6.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    if (showBackButton || searching) IconButton(if (searching) ::closeSearch else onBack) {
+                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Назад")
+                    } else Spacer(Modifier.width(10.dp))
+                    if (searching) {
+                        val focus = remember { FocusRequester() }
+                        LaunchedEffect(Unit) { focus.requestFocus() }
+                        TextField(term, { term = it; selection = 0 }, singleLine = true,
+                            modifier = Modifier.weight(1f).focusRequester(focus),
+                            shape = MaterialTheme.shapes.extraLarge,
+                            placeholder = { Text("Поиск в чате", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                            colors = TextFieldDefaults.colors(focusedIndicatorColor = Color.Transparent,
+                                unfocusedIndicatorColor = Color.Transparent))
+                        IconButton({ selection = (selection + 1) % results.size }, enabled = results.isNotEmpty()) {
+                            Icon(Icons.Rounded.KeyboardArrowUp, "Старше")
+                        }
+                        IconButton({ selection = Math.floorMod(selection - 1, results.size) }, enabled = results.isNotEmpty()) {
+                            Icon(Icons.Rounded.KeyboardArrowDown, "Новее")
+                        }
                     } else {
-                        MaterialTheme.colorScheme.surfaceContainerHigh
-                    },
-                    shape = CircleShape,
-                    onClick = {
-                        onOpenSecurityInfo()
-                        showSecuritySheet = true
-                    },
-                    modifier = Modifier.size(48.dp),
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                            imageVector = Icons.Rounded.Lock,
-                            contentDescription = "Информация о шифровании",
-                            tint = if (securityInfo?.required == true || chat?.isSecret == true) {
-                                NiosThemeDefaults.extendedColors.onSecureContainer
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            },
-                            modifier = Modifier.size(20.dp),
-                        )
+                        ShapeMorphAvatar(chat?.name ?: "Чат", chat?.avatarUrl, chat?.kind ?: NiosEntityKind.DIRECT,
+                            size = 42.dp, isOnline = chat?.isOnline == true)
+                        Column(Modifier.weight(1f).padding(horizontal = 10.dp)) {
+                            Text(chat?.name ?: "Чат", style = MaterialTheme.typography.titleMediumEmphasized,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(when {
+                                isTyping -> "печатает…"
+                                chat?.isSaved == true -> "Только для вас"
+                                chat?.isOnline == true -> "в сети"
+                                chat?.chatType == "group" && chat.membersCount > 0 -> "Участники · ${chat.membersCount}"
+                                else -> chat?.username?.let { "@$it" } ?: "не в сети"
+                            }, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                color = if (isTyping || chat?.isOnline == true) colors.secondary else colors.onSurfaceVariant)
+                        }
+                        IconButton({ searching = true }) { Icon(Icons.Rounded.Search, "Поиск по переписке") }
+                        val secure = securityInfo?.required == true || chat?.isSecret == true
+                        IconButton({ onOpenSecurityInfo(); showSecuritySheet = true }) {
+                            Icon(if (secure) Icons.Rounded.Lock else Icons.Rounded.Info,
+                                "Защита чата", tint = if (secure) colors.secondary else colors.onSurfaceVariant)
+                        }
                     }
                 }
             }
-        }
-
-        // Messages list
-        if (history == HistoryState.FAILED) {
-            TextButton(onClick = retryHistory, modifier = Modifier.align(Alignment.CenterHorizontally)) {
-                Text("История недоступна · Повторить", color = MaterialTheme.colorScheme.error)
+            if (searching) Surface(Modifier.fillMaxWidth(), color = colors.surfaceContainerLowest) {
+                Text(when {
+                    term.isBlank() -> "Поиск в загруженных сообщениях"
+                    results.isEmpty() -> "В загруженных сообщениях ничего нет"
+                    else -> "${selection + 1} из ${results.size}"
+                }, Modifier.padding(12.dp, 5.dp), style = MaterialTheme.typography.bodySmall, textAlign = TextAlign.Center)
             }
-        }
-        if (messages.isEmpty() && pending.isEmpty()) {
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-                    .padding(24.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                if (history == HistoryState.LOADING) LoadingIndicator()
-                if (history == HistoryState.READY) Text(
-                    text = if (chat?.isSaved == true) "Сохраните здесь важное" else "Начните разговор",
-                    style = MaterialTheme.typography.bodyLarge,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+            val locked = remember(messages) { messages.any { it.isE2ee && !it.e2eeDecrypted } }
+            if (transfer != null && locked && chat?.isSecret != true && !searching) {
+                FilledTonalButton({ showTransfer = true }, Modifier.align(Alignment.CenterHorizontally).padding(top = 6.dp)) {
+                    Icon(Icons.Rounded.PhonelinkLock, null)
+                    Spacer(Modifier.width(8.dp))
+                    Text("Восстановить ключи переписки")
+                }
             }
-        } else {
-            LazyColumn(
-                state = list,
-                reverseLayout = true,
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth(),
-                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.Bottom),
-            ) {
-                items(pending, key = { it.id }, contentType = { "pending" }) { item ->
-                    Column(Modifier.fillMaxWidth().animateItem(motion.defaultEffectsSpec(),
-                        if (reduced) null else motion.defaultSpatialSpec(), motion.fastEffectsSpec()),
-                        horizontalAlignment = Alignment.End) {
-                        Surface(color = MaterialTheme.colorScheme.primaryContainer, shape = MaterialTheme.shapes.large) {
-                            Column(Modifier.widthIn(max = 300.dp).padding(12.dp, 8.dp)) {
-                                item.replyTo?.let { Text(byId[it]?.text ?: "Ответ", maxLines = 1,
-                                    style = MaterialTheme.typography.labelSmall, overflow = TextOverflow.Ellipsis) }
-                                Text(item.text)
-                                Text(if (item.failed) "Нет подтверждения" else "Отправляется…",
-                                    style = MaterialTheme.typography.labelSmall)
+            if (history == HistoryState.FAILED) Surface(
+                onClick = retryHistory, shape = CircleShape, color = colors.surface,
+                modifier = Modifier.align(Alignment.CenterHorizontally).padding(top = 8.dp)) {
+                Text("Не удалось обновить · Повторить", Modifier.padding(12.dp, 6.dp),
+                    style = MaterialTheme.typography.labelMedium, color = colors.error)
+            }
+            Box(Modifier.fillMaxWidth().weight(1f)) {
+                if (messages.isEmpty() && pending.isEmpty()) {
+                    if (history == HistoryState.LOADING) LoadingIndicator(Modifier.align(Alignment.Center))
+                    if (history == HistoryState.READY) Surface(
+                        Modifier.align(Alignment.Center), shape = MaterialTheme.shapes.extraLarge, color = colors.surface) {
+                        Column(Modifier.padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                            NiosLogoMark(Modifier.size(62.dp), colors.primary)
+                            Spacer(Modifier.height(8.dp))
+                            Text(if (chat?.isSaved == true) "Сохраните здесь важное" else "Начните разговор",
+                                style = MaterialTheme.typography.titleMedium)
+                        }
+                    }
+                } else LazyColumn(state = list, reverseLayout = true, modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(3.dp, Alignment.Bottom)) {
+                    items(pending, key = { it.id }, contentType = { "pending" }) { item ->
+                        val original = item.replyTo?.let(byId::get)
+                        val parts = remember(item.text, original) { splitReply(item.text, original) }
+                        Column(Modifier.fillMaxWidth().animateItem(motion.defaultEffectsSpec(),
+                            if (reduced) null else motion.defaultSpatialSpec(), motion.fastEffectsSpec()),
+                            horizontalAlignment = Alignment.End) {
+                            Surface(color = colors.primaryContainer, shape = MaterialTheme.shapes.large) {
+                                Column(Modifier.widthIn(max = 300.dp).padding(12.dp, 8.dp)) {
+                                    if (item.replyTo != null) ReplyStrip(original, ownUserId, parts.excerpt,
+                                        { jump = item.replyTo }, Modifier.width(IntrinsicSize.Max),
+                                        colors.onPrimaryContainer, colors.onPrimaryContainer)
+                                    Text(parts.body)
+                                    Text(if (item.failed) "Нет подтверждения" else "Отправляется…",
+                                        style = MaterialTheme.typography.labelSmall)
+                                }
+                            }
+                            if (item.failed) Surface(shape = CircleShape, color = colors.surface) {
+                                Row {
+                                    TextButton({ onDiscard(item) }) { Text("Убрать") }
+                                    TextButton({ onRetry(item) }) { Text("Повторить") }
+                                }
                             }
                         }
-                        if (item.failed) FlowRow {
-                            TextButton({ onDiscard(item) }) { Text("Убрать") }
-                            TextButton({ onRetry(item) }) { Text("Повторить") }
-                        }
                     }
-                }
-                itemsIndexed(
-                    items = messages,
-                    key = { _, msg -> msg.id },
-                    contentType = { _, msg -> msg.msgType },
-                ) { index, msg ->
-                    val isOwn = ownUserId != null && msg.senderId == ownUserId
-                    val olderMsg = messages.getOrNull(index + 1)
-                    val newerMsg = messages.getOrNull(index - 1)
-                    val day = remember(msg.sentAt) { messageDay(msg.sentAt) }
-                    val dayStart = day != remember(olderMsg?.sentAt) { messageDay(olderMsg?.sentAt) }
-                    val sameAsOlder = !dayStart && olderMsg?.senderId == msg.senderId
-                    val sameAsNewer = newerMsg?.senderId == msg.senderId && day == remember(newerMsg.sentAt) { messageDay(newerMsg.sentAt) }
-
-                    Column(Modifier.fillMaxWidth().animateItem(
-                        fadeInSpec = motion.defaultEffectsSpec(),
-                        placementSpec = if (reduced) null else motion.defaultSpatialSpec(),
-                        fadeOutSpec = motion.fastEffectsSpec(),
-                    )) {
-                        if (dayStart && day != null) {
-                            Surface(Modifier.align(Alignment.CenterHorizontally).padding(vertical = 12.dp),
-                                shape = CircleShape, color = MaterialTheme.colorScheme.surfaceContainerHigh) {
-                                Text(day, Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
-                                    style = MaterialTheme.typography.labelMedium)
+                    itemsIndexed(messages, key = { _, m -> m.id }, contentType = { _, m -> m.msgType }) { index, msg ->
+                        val older = messages.getOrNull(index + 1)
+                        val newer = messages.getOrNull(index - 1)
+                        val time = times[msg.sentAt]
+                        val before = times[older?.sentAt]
+                        val after = times[newer?.sentAt]
+                        val day = time.day
+                        val first = day != before.day
+                        val above = !first && consecutive(msg, older, time.instant, before.instant)
+                        val below = day == after.day && consecutive(msg, newer, time.instant, after.instant)
+                        Column(Modifier.fillMaxWidth().animateItem(motion.defaultEffectsSpec(),
+                            if (reduced) null else motion.defaultSpatialSpec(), motion.fastEffectsSpec())) {
+                            if (first && day != null) Surface(
+                                Modifier.align(Alignment.CenterHorizontally).padding(vertical = 9.dp),
+                                shape = CircleShape, color = colors.surfaceContainerLowest) {
+                                Text(messageDay(day), Modifier.padding(13.dp, 5.dp), style = MaterialTheme.typography.labelSmall,
+                                    color = colors.onSurfaceVariant)
                             }
+                            MessageBubbleItem(msg, msg.replyToId?.let(byId::get), ownUserId,
+                                isGroup = chat?.chatType == "group",
+                                sameAsOlder = above, sameAsNewer = below,
+                                time = time.label, showTime = !below || time.label != after.label,
+                                highlighted = highlight == msg.id || (searching && results.getOrNull(selection)?.id == msg.id),
+                                reactions = remember(msg.reactionsJson) { parseReactions(msg.reactionsJson) },
+                                onActions = { actions = msg.id }, onQuote = { jump = msg.replyToId },
+                                onReply = { startReply(msg, null) }, onReact = { onReact(msg.id, it) },
+                                modifier = Modifier.padding(top = if (above || first) 0.dp else 7.dp))
                         }
-                        MessageBubbleItem(
-                            message = msg,
-                            quoted = msg.replyToId?.let(byId::get),
-                            onQuote = { jump = msg.replyToId },
-                            highlighted = highlight == msg.id,
-                            showTime = !sameAsNewer || formatShortTime(msg.sentAt) != formatShortTime(newerMsg.sentAt),
-                            showSender = chat?.chatType == "group" && !isOwn && !sameAsOlder,
-                            isOwn = isOwn,
-                            sameAsOlder = sameAsOlder,
-                            sameAsNewer = sameAsNewer,
-                            reactions = remember(msg.reactionsJson) { parseReactions(msg.reactionsJson) },
-                            onReply = { replyTo = msg },
-                            onReact = { emoji -> onReact(msg.id, emoji) },
-                            onDelete = { onDeleteMessage(msg.id) },
-                            modifier = Modifier.padding(top = if (sameAsOlder) 0.dp else 8.dp),
-                        )
                     }
-                }
-            }
-        }
-
-        // Reply bar
-        AnimatedVisibility(
-            visible = replyTo != null,
-            enter = if (reduced) fadeIn(motion.fastEffectsSpec()) else
-                expandVertically(motion.defaultSpatialSpec()) + fadeIn(motion.defaultEffectsSpec()),
-            exit = if (reduced) fadeOut(motion.fastEffectsSpec()) else
-                shrinkVertically(motion.defaultSpatialSpec()) + fadeOut(motion.fastEffectsSpec()),
-        ) {
-            val target = replyTo
-            if (target != null) {
-                Surface(
-                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                    shape = RoundedCornerShape(18.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 14.dp)
-                        .padding(bottom = 6.dp),
-                ) {
-                    Row(
-                        modifier = Modifier.padding(start = 14.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Rounded.Reply,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(18.dp),
-                        )
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = target.senderDisplayName.ifBlank { "Ответ" },
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.primary,
-                                maxLines = 1,
-                            )
-                            Text(
-                                text = target.text,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                        IconButton(onClick = { replyTo = null }) {
-                            Icon(
-                                imageVector = Icons.Rounded.Close,
-                                contentDescription = "Отменить ответ",
-                                modifier = Modifier.size(18.dp),
-                            )
+                    if (loadingEarlier || earlierFailed) item(key = "history-page", contentType = "page") {
+                        Box(Modifier.fillMaxWidth().padding(8.dp), contentAlignment = Alignment.Center) {
+                            if (earlierFailed) FilledTonalButton({ retryPage++ }) { Text("Загрузить предыдущие сообщения") }
+                            else LoadingIndicator()
                         }
                     }
                 }
-            }
-        }
-
-        // Floating pill composer
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .navigationBarsPadding()
-                .padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.Bottom,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Surface(
-                color = MaterialTheme.colorScheme.surfaceContainerLowest,
-                shape = RoundedCornerShape(28.dp),
-                modifier = Modifier.weight(1f),
-            ) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 18.dp, vertical = 14.dp),
-                    contentAlignment = Alignment.CenterStart,
-                ) {
-                    if (draft.text.isEmpty()) {
-                        Text(
-                            text = "Сообщение",
-                            style = MaterialTheme.typography.bodyLarge,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
+                androidx.compose.animation.AnimatedVisibility(showLatest,
+                    modifier = Modifier.align(Alignment.BottomEnd).padding(12.dp),
+                    enter = if (reduced) fadeIn() else scaleIn(motion.fastSpatialSpec()) + fadeIn(motion.fastEffectsSpec()),
+                    exit = fadeOut(motion.fastEffectsSpec())) {
+                    FloatingActionButton(onClick = ::latest, shape = CircleShape, modifier = Modifier.size(48.dp),
+                        containerColor = colors.surfaceContainerLowest, contentColor = colors.primary) {
+                        Icon(Icons.Rounded.KeyboardArrowDown, "К последним сообщениям")
                     }
-                    BasicTextField(
-                        state = draft,
-                        textStyle = MaterialTheme.typography.bodyLarge.copy(
-                            color = MaterialTheme.colorScheme.onSurface,
-                        ),
-                        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                        lineLimits = TextFieldLineLimits.MultiLine(maxHeightInLines = 5),
-                        modifier = Modifier.fillMaxWidth().semantics { contentDescription = "Сообщение" },
-                    )
                 }
             }
-
-            val canSend = draft.text.isNotBlank() && ownUserId != null
-            val radius by animateDpAsState(if (canSend) 16.dp else 26.dp, motion.fastSpatialSpec(), label = "sendCorner")
-            val sendBg by animateColorAsState(
-                targetValue = if (canSend) {
-                    MaterialTheme.colorScheme.primary
-                } else {
-                    MaterialTheme.colorScheme.surfaceContainerHigh
-                },
-                animationSpec = MaterialTheme.motionScheme.fastEffectsSpec(),
-                label = "sendBg",
-            )
-            val sendFg by animateColorAsState(
-                targetValue = if (canSend) {
-                    MaterialTheme.colorScheme.onPrimary
-                } else {
-                    MaterialTheme.colorScheme.onSurfaceVariant
-                },
-                animationSpec = MaterialTheme.motionScheme.fastEffectsSpec(),
-                label = "sendFg",
-            )
-
-            Surface(
-                enabled = canSend,
-                color = sendBg,
-                shape = RoundedCornerShape(radius),
-                onClick = {
-                    if (canSend) {
-                        haptics(NiosHaptic.Tap)
-                        val textToSend = draft.text.toString()
-                        val replyId = replyTo?.id
-                        onSendMessage(textToSend, replyId)
-                        draft.clearText()
-                        replyTo = null
-                        scope.launch { list.scrollToItem(0) }
-                    }
-                },
-                modifier = Modifier.size(52.dp).statePulse(canSend),
-            ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Rounded.Send,
-                        contentDescription = "Отправить",
-                        tint = sendFg,
-                        modifier = Modifier.size(22.dp),
-                    )
-                }
-            }
+            if (!searching) ChatComposer(draft, ownUserId, source, excerpt.takeIf { source != null },
+                ::stopReply, { jump = replyId }, onNotifyTyping) { body ->
+                onSendMessage(body, source?.id)
+                stopReply()
+                latest()
+            } else Spacer(Modifier.navigationBarsPadding())
         }
     }
+    BackHandler(searching) { closeSearch() }
+    actions?.let(byId::get)?.let { message ->
+        MessageActions(message, ownUserId, { actions = null },
+            { startReply(message, it) }, { onReact(message.id, it) }, { onDeleteMessage(message.id) })
+    }
 
+    if (showTransfer && transfer != null) KeyTransferDialog(transfer, { showTransfer = false }, onImported)
     if (showSecuritySheet) {
         ModalBottomSheet(
             onDismissRequest = { showSecuritySheet = false },
@@ -595,14 +427,11 @@ fun ChatDetailScreen(
 
 private val dateFormat = DateTimeFormatter.ofLocalizedDate(FormatStyle.MEDIUM)
 
-private fun messageDay(iso: String?): String? = iso?.let {
-    runCatching {
-        val day = Instant.parse(it).atZone(ZoneId.systemDefault()).toLocalDate()
-        val today = java.time.LocalDate.now()
-        when (day) {
-            today -> "Сегодня"
-            today.minusDays(1) -> "Вчера"
-            else -> day.format(dateFormat)
-        }
-    }.getOrNull()
+private fun messageDay(day: LocalDate): String {
+    val today = LocalDate.now()
+    return when (day) {
+        today -> "Сегодня"
+        today.minusDays(1) -> "Вчера"
+        else -> day.format(dateFormat)
+    }
 }

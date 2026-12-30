@@ -248,12 +248,14 @@ fun NiosTheme(
     dynamicColor: Boolean = true,
     amoledBlack: Boolean = false,
     palette: Palette = Palette.NIOS,
+    animateMesh: Boolean = true,
     content: @Composable () -> Unit,
 ) {
     val amoled = darkTheme && amoledBlack
     val colorScheme = paletteColors(if (dynamicColor) Palette.WALLPAPER else palette, darkTheme, amoled)
     CompositionLocalProvider(
         androidx.compose.material3.LocalContentColor provides colorScheme.onSurface,
+        LocalMeshMotion provides animateMesh,
         LocalReducedMotion provides observeReducedMotion(),
         LocalNiosExtendedColors provides if (darkTheme) DarkExtended else LightExtended,
         LocalTonalElevationEnabled provides !amoled,

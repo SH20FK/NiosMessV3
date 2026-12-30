@@ -59,10 +59,17 @@ data class PendingMessage(
 @Serializable
 internal data class StoredOutbox(val owner: Long, val messages: List<PendingMessage>)
 
+@Serializable
+data class ChatDraft(val text: String, val replyId: Long? = null, val excerpt: String? = null)
+
+@Serializable
+internal data class StoredDrafts(val owner: Long, val chats: Map<Long, ChatDraft>)
+
 class AndroidKeyStoreVault(private val context: Context) {
 
     private val keyAlias = "nios_master_vault_v3"
     private val outboxKey = stringPreferencesKey("encrypted_outbox_v1")
+    private val draftsKey = stringPreferencesKey("encrypted_drafts_v1")
     private val payloadKey = stringPreferencesKey("encrypted_session_v3")
     private val json = Json { ignoreUnknownKeys = true }
 
@@ -91,9 +98,30 @@ class AndroidKeyStoreVault(private val context: Context) {
         write(payloadKey, json.encodeToString(session).encodeToByteArray())
     }
 
+    /** A pairing response arriving after logout must never recreate or replace the session. */
+    suspend fun updateIdentity(expected: StoredSession, identity: StoredIdentityKeys) = withContext(Dispatchers.IO) {
+        require(expected.userId != null && !expected.messengerToken.isNullOrBlank())
+        val updated = expected.copy(identity = identity)
+        write(payloadKey, json.encodeToString(updated).encodeToByteArray(), expected)
+        updated
+    }
+
     suspend fun saveOutbox(owner: Long, messages: List<PendingMessage>) = withContext(Dispatchers.IO) {
         if (messages.isEmpty()) clearOutbox()
         else write(outboxKey, json.encodeToString(StoredOutbox(owner, messages)).encodeToByteArray())
+    }
+
+    suspend fun saveDrafts(owner: Long, drafts: Map<Long, ChatDraft>) = withContext(Dispatchers.IO) {
+        if (drafts.isEmpty()) clearDrafts()
+        else write(draftsKey, json.encodeToString(StoredDrafts(owner, drafts)).encodeToByteArray())
+    }
+
+    suspend fun loadDrafts(owner: Long): Map<Long, ChatDraft> = withContext(Dispatchers.IO) {
+        read<StoredDrafts>(draftsKey)?.takeIf { it.owner == owner }?.chats.orEmpty()
+    }
+
+    suspend fun clearDrafts() {
+        context.niosVaultDataStore.edit { it.remove(draftsKey) }
     }
 
     suspend fun clearOutbox() {
@@ -106,7 +134,11 @@ class AndroidKeyStoreVault(private val context: Context) {
             .map { it.copy(failed = true) }
     }
 
-    private suspend fun write(key: Preferences.Key<String>, plaintext: ByteArray) {
+    private suspend fun write(
+        key: Preferences.Key<String>,
+        plaintext: ByteArray,
+        expected: StoredSession? = null,
+    ) {
         try {
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.ENCRYPT_MODE, getOrCreateMasterKey())
@@ -120,6 +152,9 @@ class AndroidKeyStoreVault(private val context: Context) {
             packed.fill(0)
             ciphertext.fill(0)
             context.niosVaultDataStore.edit { prefs ->
+                if (expected != null) {
+                    check(prefs[payloadKey]?.let { decrypt<StoredSession>(it) } == expected)
+                }
                 prefs[key] = encoded
             }
         } finally {
@@ -131,6 +166,10 @@ class AndroidKeyStoreVault(private val context: Context) {
 
     private suspend inline fun <reified T> read(key: Preferences.Key<String>): T? {
         val encoded = context.niosVaultDataStore.data.map { it[key] }.first() ?: return null
+        return decrypt<T>(encoded)
+    }
+
+    private inline fun <reified T> decrypt(encoded: String): T? {
         val packed = try {
             Base64.decode(encoded, Base64.NO_WRAP)
         } catch (_: IllegalArgumentException) {
@@ -167,6 +206,7 @@ class AndroidKeyStoreVault(private val context: Context) {
         context.niosVaultDataStore.edit { prefs ->
             prefs.remove(payloadKey)
             prefs.remove(outboxKey)
+            prefs.remove(draftsKey)
         }
     }
 }

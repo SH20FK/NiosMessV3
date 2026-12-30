@@ -32,7 +32,7 @@ data class ChatEntity(
     val partnerUserId: Long?,
 )
 
-@Entity(tableName = "messages")
+@Entity(tableName = "messages", indices = [androidx.room.Index(value = ["chatId", "isDeleted", "id"])])
 data class MessageEntity(
     @PrimaryKey val id: Long,
     val chatId: Long,
@@ -97,8 +97,14 @@ interface MessageDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(message: MessageEntity)
 
+    @Query("SELECT id FROM messages WHERE chatId = :chatId AND isDeleted = 0 AND isE2ee = 1 AND e2eeDecrypted = 0 AND id < :before ORDER BY id DESC")
+    suspend fun lockedBefore(chatId: Long, before: Long): List<Long>
+
     @Query("UPDATE messages SET isDeleted = 1 WHERE id = :messageId")
     suspend fun markDeleted(messageId: Long)
+
+    @Query("SELECT reactionsJson FROM messages WHERE chatId = :chatId AND id = :messageId AND isDeleted = 0")
+    suspend fun reactions(chatId: Long, messageId: Long): String?
 
     @Query("UPDATE messages SET reactionsJson = :reactionsJson WHERE id = :messageId")
     suspend fun updateReactions(messageId: Long, reactionsJson: String)
@@ -121,10 +127,18 @@ interface PeerIdentityDao {
 
 @Database(
     entities = [ChatEntity::class, MessageEntity::class, PeerIdentityEntity::class],
-    version = 1,
+    version = 2,
     exportSchema = false,
 )
 abstract class NiosDatabase : RoomDatabase() {
+    companion object {
+        val indexMessages = object : androidx.room.migration.Migration(1, 2) {
+            override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_messages_chatId_isDeleted_id ON messages(chatId, isDeleted, id)")
+            }
+        }
+    }
+
     abstract fun chatDao(): ChatDao
     abstract fun messageDao(): MessageDao
     abstract fun peerIdentityDao(): PeerIdentityDao

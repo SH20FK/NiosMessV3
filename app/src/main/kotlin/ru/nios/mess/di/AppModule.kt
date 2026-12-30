@@ -10,6 +10,7 @@ import dagger.hilt.components.SingletonComponent
 import okhttp3.OkHttpClient
 import ru.nios.mess.core.crypto.AndroidKeyStoreVault
 import ru.nios.mess.core.data.AppearanceStore
+import ru.nios.mess.core.data.KeyTransferRepository
 import ru.nios.mess.core.data.MessengerRepository
 import ru.nios.mess.core.data.NiosDatabase
 import ru.nios.mess.core.network.NiosIdAuthClient
@@ -54,13 +55,17 @@ object AppModule {
     @Singleton
     fun provideDatabase(@ApplicationContext context: Context): NiosDatabase =
         Room.databaseBuilder(context, NiosDatabase::class.java, "niosmess_v3.db")
-            .fallbackToDestructiveMigration(dropAllTables = true)
+            .addMigrations(NiosDatabase.indexMessages)
             .build()
 
     @Provides
     @Singleton
     fun provideAppearanceStore(@ApplicationContext context: Context): AppearanceStore =
         AppearanceStore(context)
+
+    @Provides
+    @Singleton
+    fun provideKeyTransferRepository(client: NiosWsClient) = KeyTransferRepository(client)
 
     @Provides
     @Singleton

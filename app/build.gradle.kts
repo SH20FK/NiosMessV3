@@ -18,8 +18,10 @@ android {
         applicationId = "ru.nios.mess"
         minSdk = 28
         targetSdk = 35
-        versionCode = 1
-        versionName = "3.0.0-alpha1"
+        // A release workflow run has one immutable Android versionCode, even on rerun.
+        val releaseNumber = providers.gradleProperty("niosReleaseNumber").orNull?.toInt()
+        versionCode = if (releaseNumber != null) 30_000 + releaseNumber else 2
+        versionName = if (releaseNumber != null) "3.0.$releaseNumber" else "3.0.0-dev"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
@@ -73,6 +75,7 @@ dependencies {
     implementation(libs.coil.network.okhttp)
     implementation("androidx.browser:browser:1.9.0")
     implementation("com.google.zxing:core:3.5.3")
+    implementation("com.google.android.gms:play-services-code-scanner:16.1.0")
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.kotlinx.coroutines.android)
 

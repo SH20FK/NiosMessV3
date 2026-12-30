@@ -50,6 +50,19 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
 
+private val SavedBubble = androidx.compose.foundation.shape.GenericShape { size, _ ->
+    val w = size.width
+    val h = size.height
+    moveTo(.45f * w, .03f * h)
+    cubicTo(.07f * w, .03f * h, 0f, .22f * h, 0f, .46f * h)
+    cubicTo(0f, .64f * h, .04f * w, .72f * h, .19f * w, .8f * h)
+    lineTo(.19f * w, .96f * h)
+    quadraticTo(.2f * w, 1.02f * h, .43f * w, .88f * h)
+    cubicTo(.88f * w, .92f * h, w, .74f * h, w, .46f * h)
+    cubicTo(w, .14f * h, .82f * w, .03f * h, .45f * w, .03f * h)
+    close()
+}
+
 enum class NiosEntityKind {
     DIRECT,
     GROUP,
@@ -74,7 +87,7 @@ fun ShapeMorphAvatar(
             NiosEntityKind.DIRECT -> CircleShape
             NiosEntityKind.GROUP -> MaterialShapes.Cookie9Sided.toShape()
             NiosEntityKind.CHANNEL -> MaterialShapes.Clover4Leaf.toShape()
-            NiosEntityKind.SAVED -> MaterialShapes.Sunny.toShape()
+            NiosEntityKind.SAVED -> SavedBubble
         }
     }
 
@@ -86,7 +99,7 @@ fun ShapeMorphAvatar(
     }
     val containerColor by animateColorAsState(
         targetValue = when (entityKind) {
-            NiosEntityKind.SAVED -> MaterialTheme.colorScheme.primaryContainer
+            NiosEntityKind.SAVED -> MaterialTheme.colorScheme.primary
             NiosEntityKind.GROUP -> MaterialTheme.colorScheme.secondaryContainer
             NiosEntityKind.CHANNEL -> MaterialTheme.colorScheme.tertiaryContainer
             NiosEntityKind.DIRECT -> initialBg
@@ -96,7 +109,7 @@ fun ShapeMorphAvatar(
     )
 
     val contentColor = when (entityKind) {
-        NiosEntityKind.SAVED -> MaterialTheme.colorScheme.onPrimaryContainer
+        NiosEntityKind.SAVED -> MaterialTheme.colorScheme.onPrimary
         NiosEntityKind.GROUP -> MaterialTheme.colorScheme.onSecondaryContainer
         NiosEntityKind.CHANNEL -> MaterialTheme.colorScheme.onTertiaryContainer
         NiosEntityKind.DIRECT -> initialFg
@@ -120,9 +133,9 @@ fun ShapeMorphAvatar(
             contentAlignment = Alignment.Center,
         ) {
             if (entityKind == NiosEntityKind.SAVED) {
-                Icon(Icons.Rounded.Bookmark, null, tint = contentColor)
+                Icon(Icons.Rounded.Bookmark, null, Modifier.padding(bottom = 4.dp), tint = contentColor)
             } else {
-                Text(initials, style = MaterialTheme.typography.titleMediumEmphasized,
+                Text(initials, style = if (size >= 96.dp) MaterialTheme.typography.displaySmallEmphasized else MaterialTheme.typography.titleMediumEmphasized,
                     color = contentColor, maxLines = 1)
                 if (!avatarUrl.isNullOrBlank() && !avatarUrl.endsWith("/avatars/default.jpg")) {
                     AsyncImage(

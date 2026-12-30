@@ -181,6 +181,65 @@ val NiosTypography = Typography(
     labelSmallEmphasized = TextStyle(fontFamily = NiosSans, fontSize = 12.sp, lineHeight = 16.sp, fontWeight = FontWeight(700), letterSpacing = 0.15.sp, fontFeatureSettings = "tnum"),
 )
 
+enum class Palette(val title: String, val ink: Color, val glow: Color) {
+    NIOS("Ниос", Color(0xFF1B54F8), Color(0xFF39F1C5)),
+    LAGOON("Лагуна", Color(0xFF00676D), Color(0xFFB7F45D)),
+    ORCHID("Орхидея", Color(0xFF7135CB), Color(0xFFFF91D5)),
+    SUNSET("Закат", Color(0xFFBC3151), Color(0xFFFFBF52)),
+    DUNE("Дюна", Color(0xFF904711), Color(0xFFFFDE88)),
+    WALLPAPER("Обои", Color.Unspecified, Color.Unspecified);
+
+    companion object {
+        fun from(name: String) = entries.firstOrNull { it.name == name } ?: NIOS
+    }
+}
+
+@Composable
+fun paletteColors(palette: Palette, dark: Boolean, black: Boolean): ColorScheme {
+    val context = LocalContext.current
+    val config = androidx.compose.ui.platform.LocalConfiguration.current
+    return remember(context, config, palette, dark, black) {
+        val base = if (dark) NiosDarkColorScheme else NiosLightColorScheme
+        val colors = when {
+            palette == Palette.WALLPAPER && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S ->
+                if (dark) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
+            palette == Palette.WALLPAPER || palette == Palette.NIOS -> base
+            else -> base.tinted(palette, dark)
+        }
+        if (black && dark) colors.toAmoledBlack() else colors
+    }
+}
+
+private fun ColorScheme.tinted(p: Palette, dark: Boolean): ColorScheme {
+    val accent = lerp(p.ink, Color.White, .67f)
+    val deep = lerp(p.ink, Color.Black, .68f)
+    val pale = lerp(p.ink, Color.White, .84f)
+    val companion = lerp(p.glow, Color.Black, .62f)
+    val soft = lerp(p.glow, Color.White, .58f)
+    fun tone(amount: Float) = if (dark) Color(accent.red * amount, accent.green * amount, accent.blue * amount)
+        else lerp(Color.White, p.ink, amount)
+    val canvas = tone(if (dark) .075f else .035f)
+    return copy(
+        primary = if (dark) accent else p.ink, onPrimary = if (dark) deep else Color.White,
+        primaryContainer = if (dark) lerp(p.ink, Color.Black, .3f) else pale,
+        onPrimaryContainer = if (dark) pale else deep, inversePrimary = if (dark) p.ink else accent,
+        secondary = if (dark) p.glow else companion,
+        onSecondary = if (dark) Color.Black else Color.White,
+        secondaryContainer = if (dark) companion else soft,
+        onSecondaryContainer = if (dark) soft else lerp(companion, Color.Black, .6f),
+        tertiary = if (dark) pale else deep, onTertiary = if (dark) deep else Color.White,
+        tertiaryContainer = tone(if (dark) .32f else .11f),
+        onTertiaryContainer = if (dark) Color.White else deep,
+        surfaceTint = if (dark) accent else p.ink, surface = canvas, background = canvas,
+        surfaceContainerLowest = if (dark) tone(.05f) else Color.White,
+        surfaceContainerLow = tone(if (dark) .105f else .06f),
+        surfaceContainer = tone(if (dark) .145f else .095f),
+        surfaceContainerHigh = tone(if (dark) .19f else .12f),
+        surfaceContainerHighest = tone(if (dark) .24f else .16f),
+        outlineVariant = tone(if (dark) .36f else .23f),
+    )
+}
+
 enum class ThemeMode { SYSTEM, LIGHT, DARK }
 
 @Composable
@@ -188,19 +247,13 @@ fun NiosTheme(
     darkTheme: Boolean = isSystemInDarkTheme(),
     dynamicColor: Boolean = true,
     amoledBlack: Boolean = false,
+    palette: Palette = Palette.NIOS,
     content: @Composable () -> Unit,
 ) {
-    val context = LocalContext.current
-    val base = when {
-        dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S ->
-            if (darkTheme) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
-        darkTheme -> NiosDarkColorScheme
-        else -> NiosLightColorScheme
-    }
     val amoled = darkTheme && amoledBlack
-    val colorScheme = remember(base, amoled) { if (amoled) base.toAmoledBlack() else base }
-
+    val colorScheme = paletteColors(if (dynamicColor) Palette.WALLPAPER else palette, darkTheme, amoled)
     CompositionLocalProvider(
+        androidx.compose.material3.LocalContentColor provides colorScheme.onSurface,
         LocalReducedMotion provides observeReducedMotion(),
         LocalNiosExtendedColors provides if (darkTheme) DarkExtended else LightExtended,
         LocalTonalElevationEnabled provides !amoled,

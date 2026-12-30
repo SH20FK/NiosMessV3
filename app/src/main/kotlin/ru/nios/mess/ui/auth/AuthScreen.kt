@@ -3,6 +3,12 @@
 package ru.nios.mess.ui.auth
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.foundation.Image
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.qrcode.QRCodeWriter
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.compose.animation.*
 import ru.nios.mess.core.designsystem.enterScreen
 import androidx.compose.foundation.layout.*
@@ -14,7 +20,8 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalUriHandler
+import androidx.activity.compose.LocalActivity
+import ru.nios.mess.MainActivity
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
@@ -30,25 +37,28 @@ import ru.nios.mess.core.designsystem.rememberReducedMotion
 @Composable
 fun AuthScreen(viewModel: AuthViewModel, sessionError: String?) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
-    val uriHandler = LocalUriHandler.current
+    val activity = LocalActivity.current as? MainActivity
     val confirmation = state as? AuthState.Confirm
+    var remote by rememberSaveable { mutableStateOf(false) }
     var opened by rememberSaveable { mutableStateOf(false) }
     var browserFailed by remember { mutableStateOf(false) }
     fun openBrowser() {
         val url = confirmation?.url ?: return
-        browserFailed = runCatching { uriHandler.openUri(url) }.isFailure
+        browserFailed = runCatching {
+            checkNotNull(activity).showNiosId(url)
+        }.isFailure
         opened = true
     }
     LaunchedEffect(confirmation) {
         if (confirmation == null) {
             opened = false
             browserFailed = false
-        } else if (!opened) openBrowser()
+        } else if (!opened && !remote) openBrowser()
     }
     val motion = MaterialTheme.motionScheme
     val reduced = rememberReducedMotion()
     val cancellable = confirmation != null || state == AuthState.Requesting
-    BackHandler(enabled = cancellable, onBack = viewModel::cancel)
+    BackHandler(enabled = cancellable, onBack = { remote = false; viewModel.cancel() })
     Surface(color = MaterialTheme.colorScheme.surface) {
         BoxWithConstraints(Modifier.fillMaxSize().safeDrawingPadding(), contentAlignment = Alignment.Center) {
             val wide = maxWidth >= 720.dp && maxHeight >= 360.dp
@@ -65,7 +75,7 @@ fun AuthScreen(viewModel: AuthViewModel, sessionError: String?) {
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(16.dp),
                 ) {
-                    if (!wide) WelcomeArt(Modifier.fillMaxWidth().height(artHeight))
+                    if (!wide && !remote) WelcomeArt(Modifier.fillMaxWidth().height(artHeight))
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         NiosLogoMark(Modifier.size(56.dp), MaterialTheme.colorScheme.primary)
                         Text("NiosMess", style = MaterialTheme.typography.displaySmallEmphasized)
@@ -95,7 +105,10 @@ fun AuthScreen(viewModel: AuthViewModel, sessionError: String?) {
                                         Text(if (current == AuthState.Requesting) "Получаем код…" else "Открываем чаты…")
                                     }
                                     is AuthState.Confirm -> {
-                                        Text("Подтвердите вход в браузере и вернитесь сюда.",
+                                        if (remote) {
+                                            VerificationQr(current.url)
+                                            Text("Сканируйте QR-код на другом устройстве или введите код на ni-os.ru/id/device. Подтвердите вход только для своего устройства.", textAlign = TextAlign.Center)
+                                        } else Text("Подтвердите вход в Nios ID и вернитесь сюда.",
                                             textAlign = TextAlign.Center)
                                         Surface(shape = MaterialTheme.shapes.extraLarge,
                                             color = MaterialTheme.colorScheme.primaryContainer) {
@@ -104,23 +117,29 @@ fun AuthScreen(viewModel: AuthViewModel, sessionError: String?) {
                                                     style = MaterialTheme.typography.headlineMediumEmphasized)
                                             }
                                         }
+                                        Expiry(current.deadline)
                                         if (browserFailed) Text("Не удалось открыть браузер. Проверьте браузер по умолчанию.",
                                             color = MaterialTheme.colorScheme.error, textAlign = TextAlign.Center)
-                                        ExpressivePrimaryButton("Открыть Nios ID", ::openBrowser)
+                                        if (remote) TextButton(onClick = ::openBrowser) { Text("Открыть на этом устройстве") }
+                                        else {
+                                            ExpressivePrimaryButton("Открыть Nios ID", ::openBrowser)
+                                            TextButton(onClick = { remote = true }) { Text("Показать QR-код") }
+                                        }
                                     }
                                     else -> {
                                         val error = (current as? AuthState.Failure)?.message ?: sessionError
-                                        Text(error ?: "Войдите или создайте аккаунт в Nios ID. Подтверждение откроется в браузере.",
+                                        Text(error ?: "Используйте свой Nios ID или создайте аккаунт при входе.",
                                             color = if (error == null) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error,
                                             style = MaterialTheme.typography.bodyLarge, textAlign = TextAlign.Center)
                                         Spacer(Modifier.height(8.dp))
                                         ExpressivePrimaryButton(if (error == null) "Войти через Nios ID" else "Повторить вход",
-                                            viewModel::start)
+                                            { remote = false; viewModel.start() })
+                                        TextButton(onClick = { remote = true; viewModel.start() }) { Text("Войти по QR-коду") }
                                     }
                                 }
                             }
                         }
-                        if (cancellable) TextButton(onClick = viewModel::cancel) { Text("Отмена") }
+                        if (cancellable) TextButton(onClick = { remote = false; viewModel.cancel() }) { Text("Отмена") }
                     }
                 }
             }
@@ -131,4 +150,32 @@ fun AuthScreen(viewModel: AuthViewModel, sessionError: String?) {
 @Composable
 internal fun WelcomeArt(modifier: Modifier) {
     AsyncImage(model = R.drawable.welcome_bubbles, contentDescription = null, modifier = modifier.enterScreen())
+}
+
+@Composable
+private fun Expiry(deadline: Long) {
+    val seconds by produceState(0L, deadline) {
+        do {
+            value = ((deadline - android.os.SystemClock.elapsedRealtime() + 999) / 1000).coerceAtLeast(0)
+            kotlinx.coroutines.delay(1000)
+        } while (value > 0)
+    }
+    Text("Код действует ещё %d:%02d".format(seconds / 60, seconds % 60),
+        style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+}
+
+@Composable
+internal fun VerificationQr(url: String) {
+    val bitmap by produceState<androidx.compose.ui.graphics.ImageBitmap?>(null, url) {
+        value = withContext(Dispatchers.Default) {
+            val size = 640
+            val bits = QRCodeWriter().encode(url, BarcodeFormat.QR_CODE, size, size)
+            val pixels = IntArray(size * size) { i ->
+                if (bits[i % size, i / size]) android.graphics.Color.BLACK else android.graphics.Color.WHITE
+            }
+            android.graphics.Bitmap.createBitmap(pixels, size, size, android.graphics.Bitmap.Config.ARGB_8888)
+                .asImageBitmap()
+        }
+    }
+    bitmap?.let { Image(it, "QR-код для подтверждения входа", Modifier.size(220.dp)) }
 }

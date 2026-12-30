@@ -17,6 +17,8 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
@@ -24,6 +26,7 @@ import kotlinx.serialization.json.putJsonArray
 import ru.nios.mess.core.crypto.AndroidKeyStoreVault
 import ru.nios.mess.core.crypto.NiosCryptoEngine
 import ru.nios.mess.core.crypto.StoredSession
+import ru.nios.mess.core.crypto.PendingMessage
 import ru.nios.mess.core.network.NiosWsClient
 import ru.nios.mess.core.network.OrdinaryE2eeChatStatusDto
 import ru.nios.mess.core.network.WsChatDto
@@ -43,6 +46,13 @@ data class ChatSecurityInfo(
     val peerEpoch: String?,
     val ownFingerprint: String?,
     val peerFingerprint: String?,
+)
+
+data class MessageHit(val id: Long, val chatId: Long, val title: String, val text: String)
+data class SearchResults(
+    val users: List<WsChatDto> = emptyList(),
+    val chats: List<WsChatDto> = emptyList(),
+    val messages: List<MessageHit> = emptyList(),
 )
 
 class MessengerRepository(
@@ -85,6 +95,13 @@ class MessengerRepository(
 
     suspend fun getCurrentUserId(): Long? = wsClient.getCurrentSession()?.userId
 
+    suspend fun loadOutbox(owner: Long) = vault.loadOutbox(owner)
+
+    suspend fun saveOutbox(owner: Long, messages: List<PendingMessage>) {
+        check(wsClient.accountId == owner)
+        vault.saveOutbox(owner, messages)
+    }
+
     suspend fun refreshChats(): Result<Unit> = runCatching {
         val el = wsClient.request(
             action = "list_chats",
@@ -104,13 +121,14 @@ class MessengerRepository(
         chatDao.upsertAll(entities)
     }
 
-    suspend fun refreshHistory(chatId: Long, pageSize: Int = 80): Result<Unit> = runCatching {
+    suspend fun refreshHistory(chatId: Long, pageSize: Int = 80, before: Long? = null): Result<Long?> = runCatching {
         val el = wsClient.request(
             action = "history",
             payload = buildJsonObject {
                 put("chat_id", chatId)
                 put("page", 1)
                 put("page_size", pageSize)
+                if (before != null) put("before_id", before)
             },
         ).getOrThrow()
 
@@ -125,11 +143,12 @@ class MessengerRepository(
         }.map { dto -> dto.toEntity(session) }
 
         messageDao.upsertAll(entities)
+        entities.minOfOrNull { it.id }
     }
 
     suspend fun markRead(chatId: Long): Result<Unit> = runCatching {
-        chatDao.clearUnread(chatId)
         wsClient.request("mark_read", buildJsonObject { put("chat_id", chatId) }).getOrThrow()
+        chatDao.clearUnread(chatId)
     }
 
     suspend fun sendTyping(chatId: Long) {
@@ -154,13 +173,12 @@ class MessengerRepository(
                 put("op", "chat")
                 put("chat_id", chatId)
             },
-        ).getOrNull()?.let {
-            runCatching { json.decodeFromJsonElement<OrdinaryE2eeChatStatusDto>(it) }.getOrNull()
-        }
-
-        val identity = session.identity
-        val payload = if (e2eeStatus != null && e2eeStatus.required && identity != null) {
-            val peerIdentity = e2eeStatus.peer?.let {
+        ).getOrThrow().jsonObject
+        requireNotNull(e2eeStatus["required"]?.jsonPrimitive?.booleanOrNull)
+        val status = json.decodeFromJsonElement<OrdinaryE2eeChatStatusDto>(e2eeStatus)
+        val payload = if (status.required) {
+            val identity = checkNotNull(session.identity)
+            val peerIdentity = status.peer?.let {
                 peerDao.upsert(
                     PeerIdentityEntity(
                         userId = it.userId,
@@ -204,7 +222,7 @@ class MessengerRepository(
             if (it.isE2ee && !it.e2eeDecrypted) it.copy(text = trimmed, e2eeDecrypted = true) else it
         }
         messageDao.upsert(entity)
-        refreshChats()
+        scope.launch { refreshChats() }
         entity
     }
 
@@ -229,8 +247,6 @@ class MessengerRepository(
         archived: Boolean? = null,
         muted: Boolean? = null,
     ): Result<Unit> = runCatching {
-        if (pinned != null) chatDao.setPinned(chatId, pinned)
-        if (archived != null) chatDao.setArchived(chatId, archived)
         wsClient.request(
             "set_chat_state",
             buildJsonObject {
@@ -240,6 +256,8 @@ class MessengerRepository(
                 if (muted != null) put("muted", muted)
             },
         ).getOrThrow()
+        if (pinned != null) chatDao.setPinned(chatId, pinned)
+        if (archived != null) chatDao.setArchived(chatId, archived)
         refreshChats()
     }
 
@@ -264,26 +282,48 @@ class MessengerRepository(
         chatId
     }
 
-    suspend fun search(query: String): Result<List<WsChatDto>> = runCatching {
+    suspend fun search(query: String): Result<SearchResults> = runCatching {
         val el = wsClient.request(
             "search",
             buildJsonObject { put("q", query.trim()) },
         ).getOrThrow()
-        val users = (el as? JsonObject)?.get("users")?.jsonArray.orEmpty()
-        users.mapNotNull { item ->
+        val data = el.jsonObject
+        val users = data["users"]?.jsonArray.orEmpty().mapNotNull { item ->
             val obj = item.jsonObject
             val id = obj["id"]?.jsonPrimitive?.longOrNull ?: return@mapNotNull null
-            val username = obj["username"]?.jsonPrimitive?.content ?: ""
-            val displayName = obj["display_name"]?.jsonPrimitive?.content ?: username
+            val username = obj["username"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+            val displayName = obj["display_name"]?.jsonPrimitive?.contentOrNull ?: username
             WsChatDto(
                 id = id,
                 chatType = "direct",
                 name = displayName,
                 username = username,
-                avatarUrl = obj["avatar_url"]?.jsonPrimitive?.content,
+                avatarUrl = obj["avatar_url"]?.jsonPrimitive?.contentOrNull,
                 partnerUserId = id,
             )
         }
+        val chats = data["chats"]?.jsonArray.orEmpty().mapNotNull {
+            runCatching { json.decodeFromJsonElement<WsChatDto>(it) }.getOrNull()
+        }
+        val messages = data["messages"]?.jsonArray.orEmpty().mapNotNull { item ->
+            val obj = item as? JsonObject ?: return@mapNotNull null
+            MessageHit(
+                (obj["message_id"] ?: obj["id"])?.jsonPrimitive?.longOrNull ?: return@mapNotNull null,
+                obj["chat_id"]?.jsonPrimitive?.longOrNull ?: return@mapNotNull null,
+                obj["chat_name"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                (obj["content"] ?: obj["text"] ?: obj["snippet"])?.jsonPrimitive?.contentOrNull.orEmpty(),
+            )
+        }
+        SearchResults(users, chats, messages)
+    }
+
+    suspend fun updateProfile(name: String, bio: String): Result<WsUserSummaryDto> = runCatching {
+        require(name.isNotBlank() && name.length <= 128 && bio.length <= 2000)
+        val el = wsClient.request("update_profile", buildJsonObject {
+            put("display_name", name)
+            put("bio", bio)
+        }).getOrThrow()
+        json.decodeFromJsonElement<WsUserSummaryDto>(el)
     }
 
     suspend fun getChatSecurity(chatId: Long): Result<ChatSecurityInfo> = runCatching {
@@ -336,6 +376,7 @@ class MessengerRepository(
     }
 
     private suspend fun clearLocalChats() {
+        vault.clearOutbox()
         _typingByChat.value = emptyMap()
         chatDao.clearAll()
         messageDao.clearAll()

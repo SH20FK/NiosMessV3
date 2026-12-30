@@ -7,7 +7,10 @@ import android.util.Base64
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.first
+import androidx.datastore.preferences.core.Preferences
 import kotlinx.coroutines.flow.map
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
@@ -44,9 +47,22 @@ data class StoredSession(
     val identity: StoredIdentityKeys? = null,
 )
 
+@Serializable
+data class PendingMessage(
+    val chatId: Long,
+    val text: String,
+    val replyTo: Long?,
+    val id: String = java.util.UUID.randomUUID().toString(),
+    val failed: Boolean = false,
+)
+
+@Serializable
+internal data class StoredOutbox(val owner: Long, val messages: List<PendingMessage>)
+
 class AndroidKeyStoreVault(private val context: Context) {
 
     private val keyAlias = "nios_master_vault_v3"
+    private val outboxKey = stringPreferencesKey("encrypted_outbox_v1")
     private val payloadKey = stringPreferencesKey("encrypted_session_v3")
     private val json = Json { ignoreUnknownKeys = true }
 
@@ -71,8 +87,26 @@ class AndroidKeyStoreVault(private val context: Context) {
         return generator.generateKey()
     }
 
-    suspend fun saveSession(session: StoredSession) {
-        val plaintext = json.encodeToString(session).encodeToByteArray()
+    suspend fun saveSession(session: StoredSession) = withContext(Dispatchers.IO) {
+        write(payloadKey, json.encodeToString(session).encodeToByteArray())
+    }
+
+    suspend fun saveOutbox(owner: Long, messages: List<PendingMessage>) = withContext(Dispatchers.IO) {
+        if (messages.isEmpty()) clearOutbox()
+        else write(outboxKey, json.encodeToString(StoredOutbox(owner, messages)).encodeToByteArray())
+    }
+
+    suspend fun clearOutbox() {
+        context.niosVaultDataStore.edit { it.remove(outboxKey) }
+    }
+
+    suspend fun loadOutbox(owner: Long): List<PendingMessage> = withContext(Dispatchers.IO) {
+        // A lost response is ambiguous. Never automatically replay after a process restart.
+        read<StoredOutbox>(outboxKey)?.takeIf { it.owner == owner }?.messages.orEmpty()
+            .map { it.copy(failed = true) }
+    }
+
+    private suspend fun write(key: Preferences.Key<String>, plaintext: ByteArray) {
         try {
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.ENCRYPT_MODE, getOrCreateMasterKey())
@@ -86,15 +120,17 @@ class AndroidKeyStoreVault(private val context: Context) {
             packed.fill(0)
             ciphertext.fill(0)
             context.niosVaultDataStore.edit { prefs ->
-                prefs[payloadKey] = encoded
+                prefs[key] = encoded
             }
         } finally {
             plaintext.fill(0)
         }
     }
 
-    suspend fun loadSession(): StoredSession? {
-        val encoded = context.niosVaultDataStore.data.map { it[payloadKey] }.first() ?: return null
+    suspend fun loadSession(): StoredSession? = withContext(Dispatchers.IO) { read<StoredSession>(payloadKey) }
+
+    private suspend inline fun <reified T> read(key: Preferences.Key<String>): T? {
+        val encoded = context.niosVaultDataStore.data.map { it[key] }.first() ?: return null
         val packed = try {
             Base64.decode(encoded, Base64.NO_WRAP)
         } catch (_: IllegalArgumentException) {
@@ -116,7 +152,7 @@ class AndroidKeyStoreVault(private val context: Context) {
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.DECRYPT_MODE, getOrCreateMasterKey(), GCMParameterSpec(128, iv))
             plaintext = cipher.doFinal(ciphertext)
-            json.decodeFromString<StoredSession>(plaintext.decodeToString())
+            json.decodeFromString<T>(plaintext.decodeToString())
         } catch (_: Exception) {
             null
         } finally {
@@ -130,6 +166,7 @@ class AndroidKeyStoreVault(private val context: Context) {
     suspend fun clearSession() {
         context.niosVaultDataStore.edit { prefs ->
             prefs.remove(payloadKey)
+            prefs.remove(outboxKey)
         }
     }
 }

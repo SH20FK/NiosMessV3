@@ -18,7 +18,7 @@ import javax.inject.Inject
 sealed interface AuthState {
     data object Welcome : AuthState
     data object Requesting : AuthState
-    data class Confirm(val code: String, val url: String) : AuthState
+    data class Confirm(val code: String, val url: String, val deadline: Long) : AuthState
     data object Connecting : AuthState
     data class Failure(val message: String) : AuthState
 }
@@ -38,7 +38,8 @@ class AuthViewModel @Inject constructor(
             state.value = AuthState.Requesting
             state.value = try {
                 val grant = client.requestCode()
-                state.value = AuthState.Confirm(grant.userCode, grant.verificationUrl)
+                state.value = AuthState.Confirm(grant.userCode, grant.verificationUrl,
+                    android.os.SystemClock.elapsedRealtime() + grant.expiresIn * 1000)
                 val token = client.awaitToken(grant)
                 state.value = AuthState.Connecting
                 repository.signIn(token)

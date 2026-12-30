@@ -11,9 +11,7 @@ import ru.nios.mess.core.designsystem.rememberReducedMotion
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
-import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -22,7 +20,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -34,6 +31,9 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.input.TextFieldLineLimits
+import androidx.compose.foundation.text.input.rememberTextFieldState
+import androidx.compose.foundation.text.input.clearText
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -48,10 +48,7 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Reply
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Lock
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.Icon
@@ -63,16 +60,15 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import ru.nios.mess.core.crypto.PendingMessage
 import ru.nios.mess.core.data.ChatEntity
 import ru.nios.mess.core.data.ChatSecurityInfo
 import ru.nios.mess.core.data.MessageEntity
@@ -81,6 +77,18 @@ import ru.nios.mess.core.designsystem.NiosHaptic
 import ru.nios.mess.core.designsystem.NiosThemeDefaults
 import ru.nios.mess.core.designsystem.ShapeMorphAvatar
 import ru.nios.mess.core.designsystem.rememberNiosHaptics
+
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.material3.LoadingIndicator
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.snapshotFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeoutOrNull
 
 @Composable
 fun ChatDetailScreen(
@@ -92,23 +100,68 @@ fun ChatDetailScreen(
     showBackButton: Boolean,
     parseReactions: (String) -> Map<String, Int>,
     onBack: () -> Unit,
-    onSendMessage: (String, Long?, (Boolean) -> Unit) -> Unit,
+    onSendMessage: (String, Long?) -> Unit,
     onNotifyTyping: () -> Unit,
     onDeleteMessage: (Long) -> Unit,
     onReact: (Long, String) -> Unit,
     onOpenSecurityInfo: () -> Unit,
+    pending: List<PendingMessage> = emptyList(),
+    onRetry: (PendingMessage) -> Unit = {},
+    onDiscard: (PendingMessage) -> Unit = {},
+    history: HistoryState = HistoryState.READY,
+    retryHistory: () -> Unit = {},
+    onRead: () -> Unit = {},
+    targetId: Long? = null,
+    findMessage: suspend (Long) -> Boolean = { false },
+    missingMessage: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val haptics = rememberNiosHaptics()
     val reduced = rememberReducedMotion()
     val motion = MaterialTheme.motionScheme
 
-    var draft by rememberSaveable { mutableStateOf("") }
-    var sending by remember { mutableStateOf(false) }
+    val draft = rememberTextFieldState()
+    val list = rememberLazyListState()
+    val scope = rememberCoroutineScope()
+    val current by rememberUpdatedState(messages)
+    val queueSize by rememberUpdatedState(pending.size)
+    var highlight by remember { mutableStateOf<Long?>(null) }
+    var jump by rememberSaveable(targetId) { mutableStateOf(targetId) }
+    LaunchedEffect(jump, history) {
+        val id = jump ?: return@LaunchedEffect
+        if (history == HistoryState.LOADING) return@LaunchedEffect
+        if (current.none { it.id == id } && findMessage(id)) {
+            withTimeoutOrNull(1500) { snapshotFlow { current.any { it.id == id } }.first { it } }
+        }
+        val index = current.indexOfFirst { it.id == id }
+        if (index >= 0) {
+            if (reduced) list.scrollToItem(index + queueSize) else list.animateScrollToItem(index + queueSize)
+            highlight = id
+            kotlinx.coroutines.delay(1250)
+            highlight = null
+        } else missingMessage()
+        jump = null
+    }
+    LaunchedEffect(history, messages.firstOrNull()?.id, jump, pending.size) {
+        if (history == HistoryState.READY && jump == null && messages.isNotEmpty()) {
+            snapshotFlow { list.layoutInfo.visibleItemsInfo.any { it.key == messages.first().id } }.first { it }
+            onRead()
+        }
+    }
     val byId = remember(messages) { messages.associateBy { it.id } }
     var replyTo by remember { mutableStateOf<MessageEntity?>(null) }
     var showSecuritySheet by remember { mutableStateOf(false) }
-    var lastTypingSentMs by remember { mutableLongStateOf(0L) }
+    val typingCallback by rememberUpdatedState(onNotifyTyping)
+    LaunchedEffect(draft) {
+        var lastSent = -2500L
+        snapshotFlow { draft.text.toString() }.collect { text ->
+            val now = android.os.SystemClock.elapsedRealtime()
+            if (text.isNotBlank() && now - lastSent >= 2500L) {
+                lastSent = now
+                typingCallback()
+            }
+        }
+    }
 
     LaunchedEffect(chat?.id) {
         replyTo = null
@@ -131,13 +184,13 @@ fun ChatDetailScreen(
         // Top app bar
         Surface(
             color = MaterialTheme.colorScheme.surfaceContainerLowest,
-            shape = RoundedCornerShape(bottomStart = 28.dp, bottomEnd = 28.dp),
+            shape = RoundedCornerShape(bottomStart = 18.dp, bottomEnd = 18.dp),
             modifier = Modifier.fillMaxWidth(),
         ) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 8.dp, vertical = 10.dp),
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
@@ -219,7 +272,12 @@ fun ChatDetailScreen(
         }
 
         // Messages list
-        if (messages.isEmpty()) {
+        if (history == HistoryState.FAILED) {
+            TextButton(onClick = retryHistory, modifier = Modifier.align(Alignment.CenterHorizontally)) {
+                Text("История недоступна · Повторить", color = MaterialTheme.colorScheme.error)
+            }
+        }
+        if (messages.isEmpty() && pending.isEmpty()) {
             Box(
                 modifier = Modifier
                     .weight(1f)
@@ -227,7 +285,8 @@ fun ChatDetailScreen(
                     .padding(24.dp),
                 contentAlignment = Alignment.Center,
             ) {
-                Text(
+                if (history == HistoryState.LOADING) LoadingIndicator()
+                if (history == HistoryState.READY) Text(
                     text = if (chat?.isSaved == true) "Сохраните здесь важное" else "Начните разговор",
                     style = MaterialTheme.typography.bodyLarge,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -235,6 +294,7 @@ fun ChatDetailScreen(
             }
         } else {
             LazyColumn(
+                state = list,
                 reverseLayout = true,
                 modifier = Modifier
                     .weight(1f)
@@ -242,6 +302,25 @@ fun ChatDetailScreen(
                 contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.Bottom),
             ) {
+                items(pending, key = { it.id }, contentType = { "pending" }) { item ->
+                    Column(Modifier.fillMaxWidth().animateItem(motion.defaultEffectsSpec(),
+                        if (reduced) null else motion.defaultSpatialSpec(), motion.fastEffectsSpec()),
+                        horizontalAlignment = Alignment.End) {
+                        Surface(color = MaterialTheme.colorScheme.primaryContainer, shape = MaterialTheme.shapes.large) {
+                            Column(Modifier.widthIn(max = 300.dp).padding(12.dp, 8.dp)) {
+                                item.replyTo?.let { Text(byId[it]?.text ?: "Ответ", maxLines = 1,
+                                    style = MaterialTheme.typography.labelSmall, overflow = TextOverflow.Ellipsis) }
+                                Text(item.text)
+                                Text(if (item.failed) "Нет подтверждения" else "Отправляется…",
+                                    style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
+                        if (item.failed) FlowRow {
+                            TextButton({ onDiscard(item) }) { Text("Убрать") }
+                            TextButton({ onRetry(item) }) { Text("Повторить") }
+                        }
+                    }
+                }
                 itemsIndexed(
                     items = messages,
                     key = { _, msg -> msg.id },
@@ -270,6 +349,9 @@ fun ChatDetailScreen(
                         MessageBubbleItem(
                             message = msg,
                             quoted = msg.replyToId?.let(byId::get),
+                            onQuote = { jump = msg.replyToId },
+                            highlighted = highlight == msg.id,
+                            showTime = !sameAsNewer || formatShortTime(msg.sentAt) != formatShortTime(newerMsg.sentAt),
                             showSender = chat?.chatType == "group" && !isOwn && !sameAsOlder,
                             isOwn = isOwn,
                             sameAsOlder = sameAsOlder,
@@ -361,7 +443,7 @@ fun ChatDetailScreen(
                         .padding(horizontal = 18.dp, vertical = 14.dp),
                     contentAlignment = Alignment.CenterStart,
                 ) {
-                    if (draft.isEmpty()) {
+                    if (draft.text.isEmpty()) {
                         Text(
                             text = "Сообщение",
                             style = MaterialTheme.typography.bodyLarge,
@@ -369,26 +451,18 @@ fun ChatDetailScreen(
                         )
                     }
                     BasicTextField(
-                        value = draft,
-                        onValueChange = { value ->
-                            draft = value
-                            val now = System.currentTimeMillis()
-                            if (value.isNotBlank() && now - lastTypingSentMs > 2_500L) {
-                                lastTypingSentMs = now
-                                onNotifyTyping()
-                            }
-                        },
+                        state = draft,
                         textStyle = MaterialTheme.typography.bodyLarge.copy(
                             color = MaterialTheme.colorScheme.onSurface,
                         ),
                         cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                        maxLines = 5,
+                        lineLimits = TextFieldLineLimits.MultiLine(maxHeightInLines = 5),
                         modifier = Modifier.fillMaxWidth().semantics { contentDescription = "Сообщение" },
                     )
                 }
             }
 
-            val canSend = draft.isNotBlank() && !sending
+            val canSend = draft.text.isNotBlank() && ownUserId != null
             val radius by animateDpAsState(if (canSend) 16.dp else 26.dp, motion.fastSpatialSpec(), label = "sendCorner")
             val sendBg by animateColorAsState(
                 targetValue = if (canSend) {
@@ -416,14 +490,12 @@ fun ChatDetailScreen(
                 onClick = {
                     if (canSend) {
                         haptics(NiosHaptic.Tap)
-                        val textToSend = draft
+                        val textToSend = draft.text.toString()
                         val replyId = replyTo?.id
-                        sending = true
-                        onSendMessage(textToSend, replyId) { success ->
-                            sending = false
-                            if (success && draft == textToSend) draft = ""
-                            if (success && replyTo?.id == replyId) replyTo = null
-                        }
+                        onSendMessage(textToSend, replyId)
+                        draft.clearText()
+                        replyTo = null
+                        scope.launch { list.scrollToItem(0) }
                     }
                 },
                 modifier = Modifier.size(52.dp).statePulse(canSend),
@@ -521,187 +593,16 @@ fun ChatDetailScreen(
     }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
-@Composable
-private fun MessageBubbleItem(
-    quoted: MessageEntity?,
-    showSender: Boolean,
-    message: MessageEntity,
-    isOwn: Boolean,
-    sameAsOlder: Boolean,
-    sameAsNewer: Boolean,
-    reactions: Map<String, Int>,
-    onReply: () -> Unit,
-    onReact: (String) -> Unit,
-    onDelete: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    var menuOpen by remember { mutableStateOf(false) }
-
-    val big = 20.dp
-    val small = 4.dp
-    val shape = if (isOwn) {
-        RoundedCornerShape(
-            topStart = big,
-            bottomStart = big,
-            topEnd = if (sameAsOlder) small else big,
-            bottomEnd = if (sameAsNewer) small else big,
-        )
-    } else {
-        RoundedCornerShape(
-            topStart = if (sameAsOlder) small else big,
-            bottomStart = if (sameAsNewer) small else big,
-            topEnd = big,
-            bottomEnd = big,
-        )
-    }
-
-    val bubbleColor = if (isOwn) {
-        MaterialTheme.colorScheme.primary
-    } else {
-        MaterialTheme.colorScheme.surfaceContainerLowest
-    }
-    val textColor = if (isOwn) {
-        MaterialTheme.colorScheme.onPrimary
-    } else {
-        MaterialTheme.colorScheme.onSurface
-    }
-
-    Box(
-        modifier = modifier.fillMaxWidth(),
-        contentAlignment = if (isOwn) Alignment.CenterEnd else Alignment.CenterStart,
-    ) {
-        Box {
-            Surface(
-                color = bubbleColor,
-                shape = shape,
-                modifier = Modifier
-                    .widthIn(max = 310.dp)
-                    .clip(shape)
-                    .combinedClickable(
-                        onClick = { menuOpen = true },
-                        onLongClick = { menuOpen = true },
-                    ),
-            ) {
-                Column(
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    if (showSender && message.senderDisplayName.isNotBlank()) {
-                        Text(message.senderDisplayName, style = MaterialTheme.typography.labelLargeEmphasized,
-                            color = MaterialTheme.colorScheme.secondary)
-                    }
-                    if (message.replyToId != null) {
-                        Surface(color = textColor.copy(alpha = 0.12f), shape = MaterialTheme.shapes.medium) {
-                            Text(quoted?.text ?: "Ответ на сообщение", Modifier.padding(8.dp),
-                                style = MaterialTheme.typography.bodySmall, color = textColor,
-                                maxLines = 2, overflow = TextOverflow.Ellipsis)
-                        }
-                    }
-                    Text(
-                        text = message.text,
-                        style = MaterialTheme.typography.bodyLarge,
-                        color = textColor,
-                    )
-
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.align(Alignment.End),
-                    ) {
-                        if (message.isE2ee) {
-                            Icon(
-                                imageVector = Icons.Rounded.Lock,
-                                contentDescription = "Зашифровано",
-                                tint = textColor.copy(alpha = 0.65f),
-                                modifier = Modifier.size(12.dp),
-                            )
-                        }
-                        Text(
-                            text = remember(message.sentAt) { formatShortTime(message.sentAt) },
-                            style = MaterialTheme.typography.labelSmall,
-                            color = textColor.copy(alpha = 0.92f),
-                        )
-                    }
-
-                    if (reactions.isNotEmpty()) {
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        ) {
-                            reactions.entries.take(4).forEach { (emoji, count) ->
-                                Surface(
-                                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                                    shape = CircleShape,
-                                    onClick = { onReact(emoji) },
-                                ) {
-                                    Text(
-                                        text = "$emoji $count",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurface,
-                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            DropdownMenu(
-                expanded = menuOpen,
-                onDismissRequest = { menuOpen = false },
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    listOf("👍", "❤️", "🔥", "😂").forEach { emoji ->
-                        Surface(
-                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                            shape = CircleShape,
-                            onClick = {
-                                menuOpen = false
-                                onReact(emoji)
-                            },
-                        ) {
-                            Text(
-                                text = emoji,
-                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-                            )
-                        }
-                    }
-                }
-                DropdownMenuItem(
-                    text = { Text("Ответить") },
-                    leadingIcon = { Icon(Icons.AutoMirrored.Rounded.Reply, contentDescription = null) },
-                    onClick = {
-                        menuOpen = false
-                        onReply()
-                    },
-                )
-                if (isOwn) {
-                    DropdownMenuItem(
-                        text = { Text("Удалить") },
-                        leadingIcon = {
-                            Icon(
-                                Icons.Rounded.DeleteOutline,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.error,
-                            )
-                        },
-                        onClick = {
-                            menuOpen = false
-                            onDelete()
-                        },
-                    )
-                }
-            }
-        }
-    }
-}
-
 private val dateFormat = DateTimeFormatter.ofLocalizedDate(FormatStyle.MEDIUM)
 
 private fun messageDay(iso: String?): String? = iso?.let {
-    runCatching { Instant.parse(it).atZone(ZoneId.systemDefault()).format(dateFormat) }.getOrNull()
+    runCatching {
+        val day = Instant.parse(it).atZone(ZoneId.systemDefault()).toLocalDate()
+        val today = java.time.LocalDate.now()
+        when (day) {
+            today -> "Сегодня"
+            today.minusDays(1) -> "Вчера"
+            else -> day.format(dateFormat)
+        }
+    }.getOrNull()
 }

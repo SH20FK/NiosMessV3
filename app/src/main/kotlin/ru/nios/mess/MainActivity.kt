@@ -3,6 +3,9 @@
 package ru.nios.mess
 
 import android.os.Bundle
+import android.net.Uri
+import androidx.browser.customtabs.CustomTabsIntent
+import androidx.lifecycle.lifecycleScope
 import androidx.compose.animation.Crossfade
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -56,9 +59,27 @@ class MainActivity : ComponentActivity() {
     @Inject lateinit var vault: AndroidKeyStoreVault
     @Inject lateinit var wsClient: NiosWsClient
 
+    private val niosTabRequest = 7309
+
+    // A dedicated request code lets Android dismiss only the tab we launched after approval.
+    @Suppress("DEPRECATION")
+    internal fun showNiosId(url: String) {
+        val tab = CustomTabsIntent.Builder()
+            .setInitialActivityHeightPx((resources.displayMetrics.heightPixels * .86f).toInt())
+            .setToolbarCornerRadiusDp(16)
+            .setShowTitle(true)
+            .build()
+        startActivityForResult(tab.intent.setData(Uri.parse(url)), niosTabRequest)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+        lifecycleScope.launch {
+            wsClient.connectionState.collect {
+                if (it == WsConnectionState.Connected) finishActivity(niosTabRequest)
+            }
+        }
 
         setContent {
             val appearance by appearanceStore.settings.collectAsStateWithLifecycle(
@@ -72,6 +93,12 @@ class MainActivity : ComponentActivity() {
                 ThemeMode.DARK -> true
             }
 
+            androidx.compose.runtime.SideEffect {
+                androidx.core.view.WindowCompat.getInsetsController(window, window.decorView).apply {
+                    isAppearanceLightStatusBars = !darkTheme
+                    isAppearanceLightNavigationBars = !darkTheme
+                }
+            }
             val scope = rememberCoroutineScope()
             var rootState by remember { mutableStateOf(AppRootState.LOADING) }
             val connectionState by wsClient.connectionState.collectAsStateWithLifecycle()
@@ -98,6 +125,7 @@ class MainActivity : ComponentActivity() {
             NiosTheme(
                 darkTheme = darkTheme,
                 dynamicColor = appearance.dynamicColor,
+                palette = ru.nios.mess.core.designsystem.Palette.from(appearance.palette),
                 amoledBlack = appearance.amoledBlack,
             ) {
                 Crossfade(rootState, animationSpec = MaterialTheme.motionScheme.slowEffectsSpec(), label = "session") { screen ->
@@ -127,8 +155,8 @@ class MainActivity : ComponentActivity() {
                             WorkspaceShell(
                                 viewModel = wsVm,
                                 appearance = appearance,
-                                onSetDynamicColor = { enabled ->
-                                    scope.launch { appearanceStore.setDynamicColor(enabled) }
+                                onSetPalette = { palette ->
+                                    scope.launch { appearanceStore.setPalette(palette.name) }
                                 },
                                 onSetThemeMode = { mode ->
                                     scope.launch { appearanceStore.setThemeMode(mode.name) }

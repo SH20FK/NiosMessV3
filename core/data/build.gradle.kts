@@ -36,6 +36,12 @@ dependencies {
     testImplementation("org.robolectric:robolectric:4.18.1")
 }
 
+// Robolectric fetches its instrumented Android SDK outside Gradle's repository resolver.
+val testSdkRepository = if (providers.environmentVariable("GITHUB_ACTIONS").orNull == "true") {
+    "https://maven-central.storage-download.googleapis.com/maven2"
+} else {
+    "https://repo.maven.apache.org/maven2"
+}
 tasks.withType<Test>().configureEach {
-    systemProperty("robolectric.dependency.repo.url", "https://repo.maven.apache.org/maven2")
+    systemProperty("robolectric.dependency.repo.url", testSdkRepository)
 }

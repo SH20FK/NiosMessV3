@@ -38,6 +38,11 @@ jobs:
           distribution: temurin
           java-version: '17'
           cache: gradle
+      - name: Cache Robolectric Android SDK
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository/org/robolectric/android-all-instrumented
+          key: robolectric-${{ runner.os }}-${{ hashFiles('core/data/build.gradle.kts', 'core/data/src/test/**/*.kt') }}
       - name: Configure push notifications when available
         env:
           FIREBASE_CONFIG: ${{ secrets.ANDROID_GOOGLE_SERVICES_JSON }}
